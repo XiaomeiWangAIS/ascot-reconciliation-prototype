@@ -1,8 +1,8 @@
 """Conservative AIC IMS verification using locked canonical IMS and SUN inputs.
 
 Run: python -m src.ascot.verify_ims_sun
-Vendor/date ordering generates bounded local contiguous or one-gap candidates.
-Proximity ranks evidence but cannot establish verification or break ambiguity.
+Allocation accounting evidence precedes identity triangulation.
+SUN supports review; it does not independently prove accounting correctness.
 """
 import argparse
 import csv
@@ -19,11 +19,8 @@ REVIEW = 'HUMAN_REVIEW_REQUIRED'
 # Canonical files contain observed Excel artifacts of about 1e-7 dollars.
 # This reconciles precision noise, never a cent-level discrepancy.
 PRECISION_TOLERANCE = Decimal('0.00001')
-MAX_BUCKET_ROWS = 64
-MAX_CANDIDATE_SPAN = 18
-MAX_COMBINATIONS = 256
 AIC_ACCOUNT = ('AIC', 'AIC Disbursements (2693)', '13012085')
-RULES_VERSION = '5'
+RULES_VERSION = '6'
 
 
 def identity(value):
@@ -115,200 +112,169 @@ def payment_agrees(ims, sun):
     return method in ('ach', 'wire', 'directdebit') and method == identity(raw)
 
 
-def ordered_evidence(pool):
-    return sorted(pool, key=lambda r: (
-        parsed_date(r.get('paid_date')) or date.max,
-        r['source_file'], r['source_sheet'], int(r['source_row'])))
+SUPPORTED = 'SUPPORTED'
+NOT_APPLICABLE = 'NOT_APPLICABLE'
 
 
-def local_window(ims, pool):
-    """Retain the whole vendor cluster; dates anchor ranking, never exclusion."""
-    anchors = [parsed_date(ims.get('transaction_datetime', '')[:10])]
-    anchors.extend(clearing_dates(ims) or [])
-    anchors = [d for d in anchors if d]
-    ordered = ordered_evidence(pool)
-    # Date is a ranking signal, never a hard day-count filter. Locality is
-    # enforced by contiguous/one-gap spans in the exact vendor/date ordering.
-    local = ordered
-    return local, anchors, ordered
+def aic_population(rows):
+    return sorted((r for r in rows if tuple(r.get(k) for k in
+                   ('company', 'bank_account_name', 'bank_account_code')) == AIC_ACCOUNT
+                   and r.get('source_sheet') == 'Page1_1'), key=row_key)
 
 
-def reconcile_candidates(ims, pool, *, sun_target_amount=None):
-    """Enumerate local ordered spans, never arbitrary monthly subsets.
+def close_amount(left, right):
+    return left is not None and right is not None and abs(left-right) <= PRECISION_TOLERANCE
 
-    A one-gap span additionally needs a common nonempty invoice reference on
-    selected rows. All plausible local sums remain rivals regardless of rank.
+
+def identity_evidence(parent, allocation, sun):
+    """No aliases, token deletion, fuzzy thresholds, or substring matching.
+
+    A populated allocation description is the most specific vendor identity;
+    otherwise use the parent payee. SUN description is its vendor/payee field.
+    Descriptive text remains in the audit, but free text never overrides a
+    materially different populated vendor field.
     """
-    # Normal transactions retain their existing sign convention. A void target
-    # is supplied explicitly from positive group members, independently of the
-    # negative member whose vendor/payment fields provide identity context.
-    target = -money(ims['source_signed_amount']) if sun_target_amount is None else sun_target_amount
-    rows, anchors, ordered = local_window(ims, pool)
-    invalid = any(money(r.get('amount')) is None or not parsed_date(r.get('paid_date'))
-                  or r.get('currency') != 'USD' or r.get('debit_credit') != 'D' for r in rows)
-    if invalid or not anchors:
-        return [], False, True
-    if len(rows) > MAX_BUCKET_ROWS:
-        return [], True, False
-    positions = {row_key(r): i for i, r in enumerate(ordered)}
-    candidates, seen = [], set()
-    for start in range(len(rows)):
-        for end in range(start + 1, min(len(rows), start + MAX_CANDIDATE_SPAN) + 1):
-            span = rows[start:end]
-            # Spans must preserve vendor/date ordering.
-            if positions[row_key(span[-1])] - positions[row_key(span[0])] != len(span) - 1:
-                continue
-            groups = [(span, 0)]
-            for gap in range(1, len(span) - 1):
-                group = span[:gap] + span[gap + 1:]
-                references = {r.get('transaction_reference', '').strip() for r in group}
-                if len(references) == 1 and '' not in references:
-                    groups.append((group, 1))
-            for group, gaps in groups:
-                key = tuple(row_key(r) for r in group)
-                if key in seen:
-                    continue
-                seen.add(key)
-                total = sum((money(r['amount']) for r in group), Decimal(0))
-                if abs(total - target) > PRECISION_TOLERANCE:
-                    continue
-                proximity = max(min(abs((parsed_date(r['paid_date']) - d).days) for d in anchors) for r in group)
-                center = sum(positions[row_key(r)] for r in group) / len(group)
-                order_distance = abs(center - ims.get('_expected_sun_position', center))
-                candidates.append({
-                    'sun_rows': [source_ref(r) for r in group],
-                    'sun_amount': str(total), 'difference': str(total - target),
-                    'payment_identity_agrees': all(payment_agrees(ims, r) for r in group),
-                    'vendor_identity': identity(ims.get('source_description')),
-                    'paid_dates': sorted({r['paid_date'] for r in group}),
-                    'transaction_references': sorted({r.get('transaction_reference', '') for r in group}),
-                    'account_agreement_count': sum(r.get('account_code') == ims.get('account_raw') for r in group),
-                    'cost_center_agreement_count': sum(r.get('cost_center') == ims.get('cost_center_raw') for r in group),
-                    'ordering_evidence': dict(gaps=gaps, max_anchor_distance_days=proximity,
-                                              relative_order_distance=order_distance,
-                                              vendor_positions=[positions[row_key(r)] for r in group]),
-                    'rank': [gaps, proximity, order_distance],
-                })
-                if len(candidates) >= MAX_COMBINATIONS:
-                    return sorted(candidates, key=lambda c: c['rank']), True, False
-    return sorted(candidates, key=lambda c: c['rank']), False, False
+    name = allocation.get('allocation_description') or parent.get('source_description')
+    return dict(ims_identity=identity(name), sun_identity=identity(sun.get('description')),
+                agrees=bool(identity(name)) and identity(name) == identity(sun.get('description')),
+                ims_description=name, parent_description=parent.get('source_description'),
+                sun_description=sun.get('description'), sun_line_description=sun.get('line_description'),
+                sun_invoice_reference=sun.get('transaction_reference'))
 
 
-def verify_transactions(ims_rows, sun_rows):
-    """Return one auditable result per IMS source transaction, in input order."""
-    ids = [r['transaction_id'] for r in ims_rows]
-    if len(set(ids)) != len(ids) or any(not value for value in ids):
+def allocation_candidates(parent, allocation, population):
+    """Enumerate all exact rows and complete explicit invoice groups.
+
+    Invoice groups require a nonempty exact reference, vendor, account and cost
+    center on one source sheet/file. Every row in that group must participate.
+    There is no subset search, ordering heuristic, or candidate-count cutoff.
+    """
+    amount = money(allocation.get('allocation_amount_numeric'))
+    account, center = allocation.get('account'), allocation.get('cost_center')
+    pool = [r for r in population if r['accounting_period'] == parent['accounting_period']]
+    if amount is None or not account or not center:
+        return [], 'INVALID_OR_MISSING_ALLOCATION_ACCOUNTING_FIELDS'
+    accounting = [r for r in pool if r.get('account_code') == account and r.get('cost_center') == center]
+    groups = defaultdict(list)
+    for r in accounting:
+        ref = str(r.get('transaction_reference') or '').strip()
+        if ref and identity(r.get('description')):
+            groups[(r['source_file'], r['source_sheet'], identity(r['description']), ref)].append(r)
+    candidates = [[r] for r in accounting if close_amount(money(r.get('amount')), amount)]
+    for rows in groups.values():
+        values = [money(r.get('amount')) for r in rows]
+        if len(rows) > 1 and all(v is not None for v in values) and close_amount(sum(values, Decimal(0)), amount):
+            candidates.append(rows)
+    result = []
+    for rows in candidates:
+        evidence = [identity_evidence(parent, allocation, r) for r in rows]
+        result.append(dict(sun_rows=[source_ref(r) for r in rows],
+                           sun_amount=str(sum((money(r['amount']) for r in rows), Decimal(0))),
+                           method='EXACT_ALLOCATION' if len(rows) == 1 else 'COMPLETE_INVOICE_GROUP',
+                           identity_evidence=evidence,
+                           vendor_agrees=all(e['agrees'] for e in evidence),
+                           payment_agrees=all(payment_agrees(parent, r) for r in rows),
+                           valid_sun_fields=all(parsed_date(r.get('paid_date')) and r.get('currency') == 'USD'
+                                                and r.get('debit_credit') == 'D' for r in rows)))
+    if result:
+        return result, None
+    # Distinguish absent evidence from a same-amount accounting conflict; neither
+    # classification asserts that the IMS transaction is erroneous.
+    conflicts = any(close_amount(money(r.get('amount')), amount) and
+                    identity_evidence(parent, allocation, r)['agrees'] for r in pool)
+    return [], 'AMOUNT_ACCOUNT_COST_CENTER_CONFLICT' if conflicts else 'NO_SUN_SUPPORT'
+
+
+def verify_transactions(ims_rows, sun_rows, allocations):
+    """Canonical allocations are required: never reconstruct them from Credit."""
+    parents = {r['transaction_id']: r for r in ims_rows}
+    if len(parents) != len(ims_rows) or any(not tid for tid in parents):
         raise ValueError('IMS transaction identifiers must be unique and nonempty')
-    keys = [row_key(r) for r in sun_rows]
-    if len(set(keys)) != len(keys):
-        raise ValueError('SUN source provenance must be unique; duplicate lines need distinct source rows')
+    if len({row_key(r) for r in sun_rows}) != len(sun_rows):
+        raise ValueError('SUN source provenance must be unique')
+    aids = [r['allocation_id'] for r in allocations]
+    if len(set(aids)) != len(aids) or any(not a for a in aids):
+        raise ValueError('IMS allocation identifiers must be unique and nonempty')
+    if any(r['transaction_id'] not in parents for r in allocations):
+        raise ValueError('Orphan IMS allocation')
+    if any(r['accounting_period'] != parents[r['transaction_id']]['accounting_period'] for r in allocations):
+        raise ValueError('Allocation accounting period disagrees with parent')
     controls, _ = ims_preverification(ims_rows)
-    population = defaultdict(list)
-    for row in sun_rows:
-        entity = tuple(row.get(k) for k in ('company', 'bank_account_name', 'bank_account_code'))
-        if entity == AIC_ACCOUNT and row.get('source_sheet') == 'Page1_1':
-            population[(row['accounting_period'], identity(row.get('description')))].append(row)
-    vendor_ims = defaultdict(list)
-    for row in ims_rows:
-        if clearing_dates(row):
-            vendor_ims[(row['accounting_period'], identity(row.get('source_description')))].append(row)
-    relative_positions = {}
-    for key, rows in vendor_ims.items():
-        rows = sorted(rows, key=lambda r: (r.get('transaction_datetime', ''), r['transaction_id']))
-        count = len(population.get(key, []))
-        for rank, row in enumerate(rows):
-            relative_positions[row['transaction_id']] = (rank + 0.5) * count / len(rows) - 0.5
-    results = []
+    population = aic_population(sun_rows)
+    linked = defaultdict(list)
     claims = defaultdict(set)
-    for ims in ims_rows:
-        tid = ims['transaction_id']
-        signed = money(ims.get('source_signed_amount'))
-        result = dict(rules_version=RULES_VERSION, ims_transaction_id=tid, accounting_period=ims['accounting_period'],
-                      ims_source=ims.copy(), status=REVIEW, verification_method=None,
-                      reason_code=None, reason_codes=[], ims_signed_amount=str(signed) if signed is not None else None,
-                      expected_sun_amount=str(-signed) if signed is not None else None,
-                      matched_sun_rows=[], matched_sun_amount=None, candidate_combinations=[],
-                      candidate_sun_rows=[], evidence_reuse_conflicts=[],
-                      ims_internal_control=controls[tid], sun_evidence_attempted=False,
-                      sun_verification_method=None, sun_eligible=bool(clearing_dates(ims)),
-                      sun_verification_status='PENDING' if clearing_dates(ims) else 'NOT_APPLICABLE',
-                      sun_exclusion_reason=None)
-        results.append(result)
-
-        def review(reason):
-            result['reason_code'] = reason
-            result['reason_codes'] = [reason]
-
-        control = controls[tid]
-        if not result['sun_eligible']:
-            result['expected_sun_amount'] = None
-            if ims.get('cleared_status') == 'same_month_void':
-                result['sun_exclusion_reason'] = 'SAME_MONTH_VOID_INTERNAL_CONTROL_ONLY'
-                # Retain the existing internal result separately. REVIEW is the
-                # legacy whole-record routing status, not a SUN failure or a
-                # requirement to obtain SUN support for an excluded void.
-                review(control['reason_code'] or 'SAME_MONTH_VOID_INTERNAL_CONTROL_ONLY')
-            else:
-                result['sun_exclusion_reason'] = 'DATE_CLEARED_MISSING_OR_INVALID'
-                review('DATE_CLEARED_MISSING_OR_INVALID')
+    by_aid = {}
+    for a in sorted(allocations, key=lambda r: r['allocation_id']):
+        p = parents[a['transaction_id']]
+        eligible = bool(clearing_dates(p))
+        r = dict(ims_allocation_id=a['allocation_id'], ims_transaction_id=p['transaction_id'],
+                 accounting_period=p['accounting_period'], ims_allocation=a.copy(),
+                 sun_support_status=REVIEW if eligible else NOT_APPLICABLE, reason_codes=[],
+                 candidate_combinations=[], matched_sun_rows=[], evidence_reuse_conflicts=[], search_complete=True)
+        linked[p['transaction_id']].append(r)
+        by_aid[a['allocation_id']] = r
+        if not eligible:
             continue
-        dates = clearing_dates(ims) or []
-        result['sun_evidence_attempted'] = True
-        if signed is None or signed == 0:
-            review('OTHER_UNRESOLVED')
-            continue
-        vendor = identity(ims.get('source_description'))
-        pool = population.get((ims['accounting_period'], vendor), []) if vendor else []
-        local, anchors, ordered = local_window(ims, pool)
-        result['candidate_window'] = dict(date_hard_cutoff_days=None,
-                                          anchor_dates=[d.isoformat() for d in anchors],
-                                          vendor_cluster_rows=len(ordered), local_rows=len(local),
-                                          expected_sun_position=relative_positions.get(tid))
-        result['candidate_sun_rows'] = [{k: v for k, v in r.items() if k != 'raw_values_json'} for r in local]
-        ranked_ims = dict(ims, _expected_sun_position=relative_positions.get(tid, 0))
-        candidates, bounded, invalid = reconcile_candidates(ranked_ims, pool)
-        result['candidate_combinations'] = candidates
-        result['search_complete'] = not bounded
-        for c in candidates:
+        candidates, reason = allocation_candidates(p, a, population)
+        r['candidate_combinations'] = candidates
+        # Vendor-inconsistent rows cannot represent this invoice. Payment and
+        # validity conflicts remain competing claims pending policy confirmation.
+        plausible = [c for c in candidates if c['vendor_agrees']]
+        for c in plausible:
             for ref in c['sun_rows']:
-                claims[row_key(ref)].add(tid)
-        if bounded or invalid:
-            # Unexamined or invalid identity-linked evidence can rival another
-            # transaction's candidate: reserve the entire pool conservatively.
-            for r in local:
-                claims[row_key(r)].add(tid)
-            review('OTHER_UNRESOLVED' if bounded else 'SUN_EVIDENCE_CONFLICT')
-            result['review_detail'] = 'Candidate search bound reached' if bounded else 'Invalid SUN amount/date/currency/debit-credit evidence'
-            continue
+                claims[row_key(ref)].add(a['allocation_id'])
         if not candidates:
-            review('NOT_SUPPORTED_BY_SUN')
-        elif any(not c['payment_identity_agrees'] for c in candidates):
-            review('SUN_EVIDENCE_CONFLICT')
-        elif len(candidates) > 1:
-            review('MULTIPLE_PLAUSIBLE_SUN_COMBINATIONS' if any(len(c['sun_rows']) > 1 for c in candidates) else 'MULTIPLE_PLAUSIBLE_SUN_MATCHES')
+            r['reason_codes'] = [reason]
+        elif not plausible:
+            r['reason_codes'] = ['VENDOR_INCONSISTENCY']
+        elif len(plausible) > 1:
+            r['reason_codes'] = ['MULTIPLE_PLAUSIBLE_MATCHES']
+        elif not plausible[0]['valid_sun_fields']:
+            r['reason_codes'] = ['INVALID_SUN_EVIDENCE']
+        elif not plausible[0]['payment_agrees']:
+            r['reason_codes'] = ['PAYMENT_TYPE_CONFLICT']
         else:
-            candidate = candidates[0]
-            result.update(status=VERIFIED,
-                          verification_method='ONE_TO_ONE' if len(candidate['sun_rows']) == 1 else 'ONE_TO_MANY',
-                          matched_sun_rows=candidate['sun_rows'], matched_sun_amount=candidate['sun_amount'],
-                          identity_evidence=candidate,
-                          sun_verification_method='ONE_TO_ONE' if len(candidate['sun_rows']) == 1 else 'ONE_TO_MANY',
-                          cleared_dates=[d.isoformat() for d in dates])
-    # Two-pass conflict resolution: ambiguous candidates also reserve evidence.
-    by_id = {r['ims_transaction_id']: r for r in results}
-    for key, owners in claims.items():
+            r.update(sun_support_status=SUPPORTED, matched_sun_rows=[dict(ref,
+                     ims_transaction_id=p['transaction_id'], ims_allocation_id=a['allocation_id'])
+                     for ref in plausible[0]['sun_rows']],
+                     matching_method=plausible[0]['method'])
+    # Second pass includes all plausible claims, including unresolved claims.
+    for key, owners in sorted(claims.items()):
         if len(owners) < 2:
             continue
-        for tid in owners:
-            result = by_id[tid]
-            result['evidence_reuse_conflicts'].append(dict(sun_row=dict(zip(('source_file', 'source_sheet', 'source_row'), key)), competing_ims_ids=sorted(owners - {tid})))
-            if 'SUN_ROW_REUSE_CONFLICT' not in result['reason_codes']:
-                result['reason_codes'].append('SUN_ROW_REUSE_CONFLICT')
-            result.update(status=REVIEW, reason_code='SUN_ROW_REUSE_CONFLICT',
-                          verification_method=None, sun_verification_method=None, matched_sun_rows=[], matched_sun_amount=None)
-    for result in results:
-        if result['sun_eligible']:
-            result['sun_verification_status'] = result['status']
+        for aid in sorted(owners):
+            r = by_aid[aid]
+            r['evidence_reuse_conflicts'].append(dict(sun_row=dict(zip(
+                ('source_file', 'source_sheet', 'source_row'), key)),
+                competing_allocation_ids=sorted(owners-{aid})))
+            r['reason_codes'].append('SUN_ROW_REUSE_CONFLICT')
+            r.update(sun_support_status=REVIEW, matched_sun_rows=[])
+    results = []
+    for p in ims_rows:
+        tid = p['transaction_id']; eligible = bool(clearing_dates(p)); lines = linked[tid]
+        values = [money(r['ims_allocation'].get('allocation_amount_numeric')) for r in lines]
+        signed = money(p.get('source_signed_amount'))
+        total = sum(values, Decimal(0)) if values and all(v is not None for v in values) else None
+        net = signed+total if signed is not None and total is not None else None
+        net_ok = net is not None and abs(net) <= PRECISION_TOLERANCE
+        reasons = sorted({c for r in lines for c in r['reason_codes']}) if eligible else []
+        if eligible:
+            if not lines: reasons.append('MISSING_IMS_ALLOCATIONS')
+            if not net_ok: reasons.append('INTERNAL_ALLOCATION_NET_FAILURE')
+            if any(r['sun_support_status'] == SUPPORTED for r in lines) and any(r['sun_support_status'] != SUPPORTED for r in lines):
+                reasons.append('PARTIAL_ALLOCATION_SUPPORT')
+        status = (SUPPORTED if lines and net_ok and all(r['sun_support_status'] == SUPPORTED for r in lines)
+                  else REVIEW) if eligible else NOT_APPLICABLE
+        exclusion = None if eligible else ('SAME_MONTH_VOID_INTERNAL_CONTROL_ONLY' if p.get('cleared_status') == 'same_month_void' else 'DATE_CLEARED_MISSING_OR_INVALID')
+        results.append(dict(rules_version=RULES_VERSION, ims_transaction_id=tid, accounting_period=p['accounting_period'],
+                            ims_source=p.copy(), ims_internal_control=controls[tid], allocations=lines,
+                            sun_eligible=eligible, sun_evidence_attempted=eligible, sun_exclusion_reason=exclusion,
+                            sun_support_status=status, sun_verification_status=status,
+                            status=VERIFIED if status == SUPPORTED else REVIEW,
+                            reason_codes=sorted(set(reasons)), reason_code=next(iter(sorted(set(reasons))), exclusion),
+                            allocation_total=str(total) if total is not None else None,
+                            allocation_net=str(net) if net is not None else None, allocation_net_passed=net_ok,
+                            matched_sun_rows=[ref for r in lines for ref in r['matched_sun_rows']] if status == SUPPORTED else []))
     return results
 
 
@@ -316,47 +282,19 @@ def summarize(results):
     summaries = []
     for period in sorted({r['accounting_period'] for r in results}):
         rows = [r for r in results if r['accounting_period'] == period]
-        normal = [r for r in rows if r['ims_source'].get('cleared_status') != 'same_month_void']
-        voids = [r for r in rows if r['ims_source'].get('cleared_status') == 'same_month_void']
-        groups = {r['ims_internal_control']['group_id']: r['ims_internal_control'] for r in voids}
-        verified = sum(r['status'] == VERIFIED for r in rows)
-        methods = Counter(r['sun_verification_method'] for r in rows if r['status'] == VERIFIED)
+        lines = [a for r in rows for a in r['allocations']]
+        supported = [r for r in rows if r['sun_support_status'] == SUPPORTED]
+        reviews = [r for r in rows if r['sun_support_status'] == REVIEW]
         summaries.append(dict(accounting_period=period, ims_source_transactions=len(rows),
                               sun_eligible_count=sum(r['sun_eligible'] for r in rows),
                               sun_excluded_count=sum(not r['sun_eligible'] for r in rows),
-                              sun_verified=verified,
-                              sun_human_review_required=sum(r['sun_eligible'] and r['status'] == REVIEW for r in rows),
-                              sun_review_reason_code_counts=dict(Counter(r['reason_code'] for r in rows if r['sun_eligible'] and r['status'] == REVIEW)),
-                              sun_exclusion_reason_counts=dict(Counter(r['sun_exclusion_reason'] for r in rows if not r['sun_eligible'])),
-                              verified=verified, one_to_one=methods['ONE_TO_ONE'], one_to_many=methods['ONE_TO_MANY'],
-                              same_month_void_verified=sum(r['status'] == VERIFIED for r in voids),
-                              human_review_required=len(rows)-verified,
-                              normal=dict(total=len(normal),
-                                          valid_clearing=sum(r['ims_internal_control']['status'] == 'PASSED' for r in normal),
-                                          invalid_missing_clearing=sum(r['ims_internal_control']['status'] != 'PASSED' for r in normal),
-                                          sun_verified=sum(r['status'] == VERIFIED for r in normal),
-                                          sun_human_review_required=sum(r['sun_evidence_attempted'] and r['status'] == REVIEW for r in normal)),
-                              same_month_void=dict(total_rows=len(voids),
-                                                   sun_excluded_rows=sum(not r['sun_eligible'] for r in voids),
-                                                   internal_passed_rows=sum(r['ims_internal_control']['status'] == 'PASSED' for r in voids),
-                                                   internal_reason_code_counts=dict(Counter(r['ims_internal_control']['reason_code'] for r in voids if r['ims_internal_control']['reason_code'])),
-                                                   zero_net_unique_pairs=sum(c['method'] == 'SAME_MONTH_VOID_NET_ZERO' for c in groups.values()),
-                                                   zero_net_groups=sum(c['method'] == 'SAME_MONTH_VOID_NET_ZERO_GROUP' for c in groups.values()),
-                                                   internal_failure_groups=sum(c['status'] == 'FAILED' for c in groups.values()),
-                                                   internal_failure_rows=sum(r['ims_internal_control']['status'] == 'FAILED' for r in voids),
-                                                   proceeding_to_sun_rows=sum(r['sun_evidence_attempted'] for r in voids),
-                                                   proceeding_to_sun_groups=len({r['ims_internal_control']['group_id'] for r in voids if r['sun_evidence_attempted']}),
-                                                   payment_activities_searched=sum(r['ims_transaction_id'] in r['ims_internal_control']['payment_activity_ids'] and r['sun_evidence_attempted'] for r in voids),
-                                                   verified_rows=sum(r['status'] == VERIFIED for r in voids),
-                                                   sun_supported_groups=len({r['ims_internal_control']['group_id'] for r in voids if r['status'] == VERIFIED}),
-                                                   sun_review_groups=len({r['ims_internal_control']['group_id'] for r in voids if r['sun_eligible'] and r['status'] == REVIEW}),
-                                                   human_review_rows=sum(r['status'] == REVIEW for r in voids),
-                                                   reason_code_counts=dict(Counter(r['reason_code'] for r in voids if r['status'] == REVIEW))),
-                              reason_code_counts=dict(Counter(r['reason_code'] for r in rows if r['status'] == REVIEW)),
-                              all_reason_code_counts=dict(Counter(c for r in rows for c in r['reason_codes'])),
-                              sun_reuse_conflict_cases=sum(bool(r['evidence_reuse_conflicts']) for r in rows),
-                              sun_reuse_conflict_rows=len({row_key(c['sun_row']) for r in rows for c in r['evidence_reuse_conflicts']}),
-                              automatic_verification_rate=verified/len(rows), human_review_rate=(len(rows)-verified)/len(rows)))
+                              fully_supported_parents=len(supported), supported_allocation_lines=sum(a['sun_support_status'] == SUPPORTED for a in lines),
+                              supported_allocations_in_fully_supported_parents=sum(len(r['allocations']) for r in supported),
+                              human_review_transactions=len(reviews),
+                              primary_review_reason_counts=dict(Counter(r['reason_code'] for r in reviews)),
+                              all_review_reason_counts=dict(Counter(c for r in reviews for c in r['reason_codes'])),
+                              proposed_backup_updates=sum(len(r['allocations']) for r in supported),
+                              je_backup_sun_rows=sum(len(r['matched_sun_rows']) for r in supported)))
     return summaries
 
 
@@ -365,43 +303,76 @@ def read_csv(path):
         return list(csv.DictReader(stream))
 
 
+def write_csv(path, rows, fields):
+    with Path(path).open('w', encoding='utf-8', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader(); writer.writerows(rows)
+
+
+def export_results(output_dir, results, sun_rows, input_paths):
+    output_dir = Path(output_dir); output_dir.mkdir(parents=True, exist_ok=True)
+    def jsonl(name, rows):
+        (output_dir/name).write_text(''.join(json.dumps(r, ensure_ascii=False, sort_keys=True)+'\n' for r in rows), encoding='utf-8')
+    jsonl('verification_results.jsonl', results)
+    jsonl('allocation_sun_support.jsonl', [a for r in results for a in r['allocations']])
+    jsonl('human_review_required.jsonl', [r for r in results if r['sun_support_status'] == REVIEW])
+    (output_dir/'verification_summary.json').write_text(json.dumps(summarize(results), indent=2, sort_keys=True)+'\n', encoding='utf-8')
+    updates, backup = [], []
+    lookup = {row_key(r): r for r in sun_rows}
+    for p in sorted(results, key=lambda r: r['ims_transaction_id']):
+        if p['sun_support_status'] != SUPPORTED: continue
+        for r in p['allocations']:
+            a = r['ims_allocation']
+            updates.append(dict(accounting_period=p['accounting_period'], ims_transaction_id=p['ims_transaction_id'],
+                                ims_allocation_id=a['allocation_id'], source_workbook=a['source_workbook'],
+                                source_sheet=a['source_sheet'], source_row=a['source_row'], current_backup=a.get('backup', ''),
+                                proposed_backup='Concur report', sun_support_status=SUPPORTED))
+            for ref in r['matched_sun_rows']:
+                row = dict(lookup[row_key(ref)])
+                row.update(ims_transaction_id=p['ims_transaction_id'], ims_allocation_id=a['allocation_id'],
+                           ims_source_row=a['source_row'], matched_amount=a['allocation_amount_numeric'],
+                           ims_account=a['account'], ims_cost_center=a['cost_center'], matching_method=r['matching_method'],
+                           matching_evidence=json.dumps(r['candidate_combinations'], sort_keys=True))
+                backup.append(row)
+    update_fields=['accounting_period','ims_transaction_id','ims_allocation_id','source_workbook','source_sheet','source_row','current_backup','proposed_backup','sun_support_status']
+    backup_fields=sorted({k for r in sun_rows for k in r})+['ims_transaction_id','ims_allocation_id','ims_source_row','matched_amount','ims_account','ims_cost_center','matching_method','matching_evidence']
+    write_csv(output_dir/'aic_ims_backup_updates.csv', updates, update_fields)
+    write_csv(output_dir/'matched_sun_je_backup.csv', backup, backup_fields)
+    def fingerprint(p):
+        return dict(path=str(p), sha256=hashlib.sha256(Path(p).read_bytes()).hexdigest())
+    names=['verification_results.jsonl','allocation_sun_support.jsonl','human_review_required.jsonl','verification_summary.json','aic_ims_backup_updates.csv','matched_sun_je_backup.csv']
+    manifest=dict(rules_version=RULES_VERSION, inputs=[fingerprint(p) for p in input_paths],
+                  source_provenance=dict(
+                      ims_workbooks=sorted({r['ims_source'].get('source_workbook', '') for r in results}),
+                      sun_source_files=sorted({r['source_file'] for r in sun_rows}),
+                      accounting_periods=sorted({r['accounting_period'] for r in results})),
+                  outputs=[fingerprint(output_dir/n) for n in names], precision_tolerance=str(PRECISION_TOLERANCE),
+                  aic_entity_account=AIC_ACCOUNT, source_sheet='Page1_1',
+                  sun_semantics='Concur-derived supporting evidence with known extraction errors; not absolute accounting truth',
+                  eligibility='Unchanged clearing_dates: actual cleared/multiple_cleared_dates only',
+                  matching='Allocation Amount + Account + Cost Center; exact normalized vendor triangulation; whole explicit invoice groups only; no subsets or ordering tie-breaks; two-pass reuse',
+                  payment_type_policy='ENFORCED; DIAGNOSTIC / PENDING ASCOT CONFIRMATION',
+                  final_control='Signed parent source amount + all linked allocation Amounts = 0 within precision tolerance',
+                  workbook_updates='Proposals only; JE insertion manual/pending')
+    (output_dir/'verification_manifest.json').write_text(json.dumps(manifest, indent=2, sort_keys=True)+'\n', encoding='utf-8')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ims', type=Path, default=Path('data/processed/aic_ims_all_months_transactions.csv'))
+    parser.add_argument('--allocations', type=Path, default=Path('data/processed/aic_ims_all_months_allocations.csv'))
     parser.add_argument('--sun-dir', type=Path, default=Path('data/processed/sun_jnl'))
-    parser.add_argument('--output-dir', type=Path, default=Path('data/processed/verification/ims_to_sun'))
+    parser.add_argument('--output-dir', type=Path, default=Path('data/processed/verification/ims_to_sun_v6'))
     args = parser.parse_args()
     files = sorted(args.sun_dir.glob('sun_jnl_????-??.csv'))
-    if not files:
-        raise FileNotFoundError('No canonical SUN files found')
-    ims = read_csv(args.ims)
+    if not files: raise FileNotFoundError('No canonical SUN files found')
+    ims, allocations = read_csv(args.ims), read_csv(args.allocations)
     sun = [r for p in files for r in read_csv(p)]
-    missing = {r['accounting_period'] for r in ims} - {r['accounting_period'] for r in sun}
-    if missing:
-        raise ValueError(f'Missing SUN periods: {sorted(missing)}')
-    results = verify_transactions(ims, sun)
-    summary = summarize(results)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    with (args.output_dir / 'verification_results.jsonl').open('w', encoding='utf-8') as stream:
-        for result in results:
-            stream.write(json.dumps(result, ensure_ascii=False) + '\n')
-    (args.output_dir / 'verification_summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
-    inputs = []
-    for path in [args.ims, *files]:
-        with path.open('rb') as stream:
-            inputs.append(dict(path=str(path), sha256=hashlib.file_digest(stream, 'sha256').hexdigest()))
-    manifest = dict(rules_version=RULES_VERSION, inputs=inputs,
-                    source_sheet='Page1_1', aic_entity_account=AIC_ACCOUNT,
-                    precision_tolerance=str(PRECISION_TOLERANCE),
-                    max_local_rows=MAX_BUCKET_ROWS, max_candidate_span=MAX_CANDIDATE_SPAN,
-                    date_hard_cutoff_days=None, max_candidate_combinations=MAX_COMBINATIONS,
-                    ims_void_control='Exact net zero by accounting period and absolute signed amount; no mandatory shared reference',
-                    sun_eligibility='Valid normalized actual cleared dates with cleared/multiple_cleared_dates status only; same-month void is internal-control-only and never claims SUN evidence',
-                    candidate_scope='Dated eligible IMS only; same period and vendor; date ranking without day cutoff; contiguous spans or one gap with shared invoice reference; ranking never resolves ambiguity',
-                    total_ims_transactions=len(results), monthly_summary_file='verification_summary.json',
-                    results_file='verification_results.jsonl')
-    (args.output_dir / 'verification_manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
-    print(json.dumps(summary, indent=2))
+    missing = {r['accounting_period'] for r in ims}-{r['accounting_period'] for r in sun}
+    if missing: raise ValueError(f'Missing SUN periods: {sorted(missing)}')
+    results = verify_transactions(ims, sun, allocations)
+    export_results(args.output_dir, results, sun, [args.ims, args.allocations, *files])
+    print(json.dumps(summarize(results), indent=2))
 
 
 if __name__ == '__main__':

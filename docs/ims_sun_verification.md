@@ -1,3 +1,62 @@
+# IMS-to-SUN supporting evidence: rules version 6
+
+SUN JNL (“Paid Invoices for SUN JNL”) is a Concur-derived supporting source with known extraction errors outside this project's remediation scope. SUN is not absolute accounting truth. `SUPPORTED` means reliable SUN supporting evidence was found; it does not independently prove accounting correctness. Missing support does not establish an IMS error. All unresolved eligible parents join one residual human-review population, retaining detailed reasons.
+
+## Canonical inputs and unchanged eligibility
+
+Use the locked sanitizer's `aic_ims_transactions` and `aic_ims_allocations`, joined by `transaction_id`. No sanitizer change or inferred reconstruction from parent Credit is needed. Allocation records retain allocation/parent IDs, source workbook/sheet/row, accounting period, Amount, Account, Cost Center, description, Backup, link basis, and other canonical provenance.
+
+`clearing_dates()` and `ims_preverification()` are unchanged. Only `cleared` and `multiple_cleared_dates` with genuine valid actual normalized dates enter SUN matching. Outstanding, returned, Same Month Void, blank/invalid/non-date statuses never generate candidates or evidence claims. Same Month Void stays IMS-internal, retaining exact pair/group net-zero controls. Date Cleared determines eligibility; date equality does not determine matching. There is no date-distance exclusion.
+
+## Allocation matching
+
+1. Filter SUN to the exact company/bank tuple `AIC / AIC Disbursements (2693) / 13012085`, sheet `Page1_1`, and the parent's accounting period.
+2. Find all allocation candidates by Amount (Decimal tolerance `0.00001`, only Excel precision noise), exact populated Account and Cost Center. Blank accounting dimensions are unresolved; do not inherit or silently repair them. The matching amount comes from canonical `allocation_amount_numeric`, never parent Credit. Supplemental rows with blank Credit remain meaningful linked allocation rows.
+3. Enumerate individual exact rows and complete explicit invoice groups. A group contains **all** rows with the same nonempty exact invoice reference, normalized vendor, Account, Cost Center, period, source file and sheet. Its total must equal the allocation Amount. No subsets, contiguous spans, one-gap search, source-Credit target, or arbitrary sum search remain. Exact rows and invoice groups remain rivals; neither takes precedence. Negative SUN rows are allowed in a complete invoice group, subject to the existing USD/D/valid-paid-date checks. Empirical witnesses justify this narrowly scoped one-to-many rule; see [inspection](ims_sun_allocation_inspection.md).
+4. Triangulate vendor after accounting candidate generation. Case/punctuation/whitespace normalization only. Use populated allocation description as the specific invoice/vendor identity, falling back to parent payee when blank, against SUN description. Preserve parent, allocation, SUN description, SUN line description and invoice reference for audit. No arbitrary fuzzy threshold, aliases, substring matching, or free-text override of inconsistent populated vendor identity. Line descriptions explain the observed invoice splits; no general semantic classifier is introduced. Vendor-inconsistent candidates are retained for audit but do not claim that invoice's evidence. If no candidate has consistent identity, review.
+5. Require exactly one vendor-consistent candidate and valid SUN USD/D/paid-date fields. Production `payment_agrees()` stays enforced: ACH/Wire/Direct Debit must agree, Check requires exact reference against raw SUN Payment Type. It remains a separable function and **DIAGNOSTIC / PENDING ASCOT CONFIRMATION** policy question. A conflicting payment candidate is not discarded to manufacture uniqueness.
+6. Perform two-pass reuse auditing across every vendor-consistent candidate, including ambiguous, invalid-SUN-field, and payment-conflicting candidates. Two allocations claiming a row both require review, even under the same parent. No greedy assignment or “first match wins.” Multiple-to-one is not enabled: no inspected whole-allocation bucket established a legitimate consolidation. Ordering/proximity never decides identity or resolves ambiguity.
+
+All candidate enumeration is exhaustive within this explicit scope; there is no bounded search or partial-success acceptance. The scope intentionally does not search other possible invoice splits. Unsupported structures stay in review. `search_complete=true` refers to this scope, not every conceivable economic relationship.
+
+## Final parent validation and exports
+
+After allocation support, require `source_signed_amount + sum(ALL linked allocation_amount_numeric) = 0` within `0.00001`. The signed canonical source amount is authoritative for this internal control. Normal outgoing Credit is negative and allocations positive. Do not net each allocation against Credit, use visual Excel formatting, or skip supplemental allocations. Missing or invalid allocation Amounts fail completeness.
+
+A parent is `SUPPORTED` only if every linked allocation is supported and the complete linked population passes final net-zero. Otherwise an eligible parent is `HUMAN_REVIEW_REQUIRED`; excluded parents have `sun_support_status=NOT_APPLICABLE`. Allocation support remains visible under a partially supported parent but cannot authorize completion or exports. Legacy `status=VERIFIED` is retained only for supported parents; legacy excluded routing remains REVIEW. Use `sun_support_status` for business semantics.
+
+Only fully supported parents authorize proposed `Backup = "Concur report"` for all corresponding linked allocation workpaper rows. Export every SUN row used by those parents for later JE backup, preserving original SUN fields and exact file/sheet/row plus IMS parent/allocation IDs and allocation source row. Raw workbooks are not edited. Automatic insertion into `AIC_A JE#3784 WF Disb Cash Expense Activity July 2026.xlsx` remains pending/manual until the storage/workflow is established.
+
+Run:
+
+```bash
+python -m src.ascot.inspect_ims_sun_allocations
+python -m src.ascot.verify_ims_sun
+python -m pytest -q
+```
+
+The verifier requires canonical allocations (`--allocations`); callers of `verify_transactions` must supply its third argument. Old two-argument callers must migrate rather than silently getting parent-Credit matching. Default output directory is versioned to preserve earlier results: `data/processed/verification/ims_to_sun_v6/`.
+
+| Output | Meaning |
+|---|---|
+| `allocation_sun_support.jsonl` | Every canonical allocation, eligibility status, candidates, identity evidence, reuse conflicts, complete original allocation provenance |
+| `verification_results.jsonl` | Parent results with internal controls, full linked allocation evidence and net-zero validation |
+| `human_review_required.jsonl` | One consolidated residual population of eligible parents only |
+| `aic_ims_backup_updates.csv` | Deterministic proposals: period, parent/allocation IDs, workbook/sheet/row, current/proposed Backup, support status |
+| `matched_sun_je_backup.csv` | Used SUN rows for fully supported parents, all original fields, exact provenance, matched allocation Amount/dimensions and matching evidence |
+| `verification_summary.json` | Monthly counts, supported allocations separately from allocations in fully supported parents, primary and overlapping review reasons |
+| `verification_manifest.json` | Rules version, canonical input hashes, output hashes, source population/provenance, tolerance and policy |
+
+Detailed review reasons include missing SUN support, accounting conflict, missing accounting fields, vendor inconsistency, payment conflict, multiple plausible matches, reuse, invalid SUN evidence, missing allocations, partial support, and internal allocation-net failure. Primary reason is deterministic lexical order; all reasons must be used to assess overlapping issues. Absence of a SUN witness does not imply accounting error. Generated historical outputs remain ignored by repository policy.
+
+[Empirical findings and July/Jan–Jul results](ims_sun_allocation_inspection.md).
+
+---
+
+## Historical specification — SUPERSEDED parent-Credit matching
+
+The following rules-v5 text is retained verbatim for history. Its parent-source-Credit-to-SUN matching, vendor-first candidate scope and bounded contiguous/one-gap search are **SUPERSEDED** by version 6. Historical counts and artifacts below are not current results. Eligibility, exact AIC population, internal void controls, precision tolerance and payment enforcement remain current as specified above.
+
 # IMS-to-SUN verification: rules version 5
 
 ## SUN-verification eligibility

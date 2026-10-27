@@ -1,6 +1,6 @@
 # Ascot AIC — current rules and decisions
 
-As of **2026-10-26**. This is the master working-memory and rule-governance document for the reconciliation prototype. It consolidates current decisions; it does not change executable rules or rewrite historical results. Relative paths below resolve from the repository root unless linked explicitly.
+As of **2026-10-27**. This is the master working-memory and rule-governance document for the reconciliation prototype. It consolidates current decisions; it does not change executable rules or rewrite historical results. Relative paths below resolve from the repository root unless linked explicitly.
 
 ## 1. Purpose, authority, and status legend
 
@@ -123,9 +123,24 @@ Do not substitute whole-month netting. No shared reference, exact date, adjacenc
 
 **After internal evaluation, neither passed nor failed Same Month Void rows enter SUN verification, generate candidates, claim SUN evidence, or join SUN reuse conflicts.** No SUN support obligation remains for those rows.
 
-Evidence: [void structure inspection](same_month_void_structure_inspection.md), `src/ascot/verify_ims_sun.py::ims_preverification`, [rules version 5](ims_sun_verification.md), and `tests/test_verify_ims_sun.py` tests for exact netting, internal-only pairs, repeated groups, and historical population separation. The inspection identified **38 flagged rows / 19 apparent pair slots**, including repeated amounts and alternative live-payment arithmetic; its exploratory pairing recommendations are not additional current requirements.
+Evidence: [void structure inspection](same_month_void_structure_inspection.md), `src/ascot/verify_ims_sun.py::ims_preverification`, [current specification and preserved rules version 5](ims_sun_verification.md), and `tests/test_verify_ims_sun.py` tests for exact netting, internal-only pairs, repeated groups, and historical population separation. The inspection identified **38 flagged rows / 19 apparent pair slots**, including repeated amounts and alternative live-payment arithmetic; its exploratory pairing recommendations are not additional current requirements.
 
-### IMS → SUN — LOCKED conservative rules version 5
+### IMS → SUN — current allocation supporting-evidence rules version 6
+
+**LOCKED design revision, 2026-10-27:** SUN JNL is a Concur-derived supporting source with known extraction errors outside project scope. SUN is not absolute truth; absent support does not mean IMS is wrong. Preserve unchanged Date Cleared eligibility: only genuine `cleared` / `multiple_cleared_dates`; Same Month Void is IMS-internal only. Date equality is not required.
+
+Reuse canonical linked allocations without changing the locked sanitizer. Match allocation **Amount + Account + Cost Center** first, then triangulate vendor/payee identity; populated allocation descriptions take precedence over parent payee. Exact normalization only; no fuzzy thresholds. Missing dimensions remain review. Supplemental rows with blank Credit still contribute their Amount. Enumerate exact SUN rows and complete explicit invoice-reference groups only, supported by observed April/June/July splits. No arbitrary subsets, parent-Credit target, first-match-wins, or ordering tie-breaks. Preserve exact AIC filter and two-pass reuse auditing, including unresolved plausible candidates. Do not enable many-to-one evidence reuse without business proof.
+
+Final IMS-internal completeness validation is signed **parent Credit + sum(all linked Amounts) = 0**, using the existing precision tolerance. A parent is fully `SUPPORTED` only when every allocation has reliable SUN support and final net-zero passes. `SUPPORTED` denotes supporting evidence, not independent accounting correctness. Consolidate every remaining eligible parent into `HUMAN_REVIEW_REQUIRED`, retaining detailed overlapping reasons. Exclusions remain `NOT_APPLICABLE`.
+
+Fully supported parents alone produce proposed `Backup = "Concur report"` updates for all linked workpaper allocation rows and matched SUN evidence for later JE backup. Do not modify raw workbooks. Automatic insertion into the July JE workbook remains **PENDING / MANUAL**. Payment type remains enforced through `payment_agrees`; relaxation remains **DIAGNOSTIC / PENDING ASCOT CONFIRMATION**, separate from allocation accounting logic.
+
+Evidence: [version 6 specification](ims_sun_verification.md), [allocation inspection and results](ims_sun_allocation_inspection.md), verifier/inspection modules and tests. Default ignored artifacts: `data/processed/verification/ims_to_sun_v6/`; manifests hash canonical inputs and every exported result. Jan–Jul: **171 fully supported parents / 731 eligible**, **204 supported allocations**, **560 residual parents**, **196 backup proposals**, **201 JE SUN rows**. July: **55 / 117**, **64 supported allocations**, **62 residual parents**, **58 proposals**, **59 JE rows**. Supported allocations under incomplete parents do not enter completion exports.
+
+### IMS → SUN — SUPERSEDED conservative rules version 5 (historical)
+
+The following describes historical parent-Credit matching and historical results, retained for provenance. Its matching unit, vendor-first scope and bounded ordered sum search are superseded by version 6 above. Unchanged eligibility, void controls, AIC filter and payment enforcement continue to apply.
+
 
 - Only statuses `cleared` / `multiple_cleared_dates` with valid actual normalized date tokens enter verification. A `cleared` row must have one distinct date. Status text with date-like content does not override exclusion.
 - Same accounting period; exact scope: company **AIC**, bank **AIC Disbursements (2693)**, code **13012085**, sheet **Page1_1**.
@@ -226,8 +241,12 @@ The component sections above identify code, tests, reports, and manifests togeth
 | 2026-10-26 | Reviewed existing later SUN inspection/sanitization/QA, void inspection, rules-v5 code/tests/manifests, sensitivity evidence, and completed July validation. Consolidated **LOCKED** internal-only void handling; marked prior SUN-void routing **SUPERSEDED**. Recorded payment relaxation as **PENDING ASCOT CONFIRMATION** supported only by **DIAGNOSTIC / EXPERIMENTAL** runs. Corrected current interpretation of July to replication, and recorded the **LOCKED** no-fuzzy-threshold design boundary. This is the review/consolidation date, not an invented date of prior business approval. |
 | 2026-10-26 — historical-principle migration | Project owner supplied earlier decisions from the outside-repository historical memo/development discussions. Carried forward **LOCKED** empirical inspection, episode/decision-level allocation, human ownership and material audit trail, general processing, WF structural boundaries, upstream-control-to-JE architecture, exception routing, and evidence/matching governance. Checked against sanitizer code, QA, synthetic workflow skeleton, rejection gate, and current verifier. No newly supplied principle required **SUPERSEDED** status; existing superseded component rules in section 7 remain unchanged. |
 
-Validation on 2026-10-26: `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider` — **77 passed**. This verifies the current suite, not unresolved business meanings or unimplemented orchestration. Reviewed `git diff` and the new-file diff; a before/after content-hash inventory confirmed that this memo is the only added file and no existing non-cache project file changed. The pre-existing deletion of `src/ascot/inspect_current_month_control_variances.py` and other pre-existing untracked work were left untouched.
+| 2026-10-27 — allocation revision | Superseded parent-Credit SUN matching after Jan–Jul allocation inspection; implemented allocation accounting-first support, final parent net-zero, residual review, proposal and JE exports. Kept eligibility/sanitizer/payment enforcement unchanged. Historical v5 documentation/results retained; payment relaxation still pending. |
 
-Documentation-only consolidation: no sanitizer, reconciliation/verifier code, tests, source workbook, manifest, or historical report/output is changed by this memo.
+Historical validation on 2026-10-26: `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider` — **77 passed**. This verifies the current suite, not unresolved business meanings or unimplemented orchestration. Reviewed `git diff` and the new-file diff; a before/after content-hash inventory confirmed that this memo is the only added file and no existing non-cache project file changed. The pre-existing deletion of `src/ascot/inspect_current_month_control_variances.py` and other pre-existing untracked work were left untouched.
+
+Historical documentation-only consolidation: no sanitizer, reconciliation/verifier code, tests, source workbook, manifest, or historical report/output is changed by this memo.
 
 Historical-principle migration validation: reviewed the incremental before/after memo diff and `git diff`; content-hash comparison confirmed that only this documentation file changed during the migration. The 77-test result above belongs to the initial consolidation; tests were not rerun for this prose-only update.
+
+Allocation revision validation on 2026-10-27: full suite `.venv/bin/python -m pytest -q` — **83 passed**. This revision changes executable matching logic, tests and documentation; the preceding documentation-only statements describe the earlier consolidation. See the version-6 inspection report for historical counts and limitations.
