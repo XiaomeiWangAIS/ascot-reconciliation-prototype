@@ -15,7 +15,7 @@ from src.ascot import verify_ims_sun as v
 from .run_july_holdout import SOURCE, SANITIZER, SUN, business_key
 
 ROOT = SOURCE.parent
-OUTPUT = ROOT / 'processed/allocation_v6'
+OUTPUT = ROOT / ('processed/allocation_v' + v.RULES_VERSION.replace('.', '_'))
 
 
 def digest(path):
@@ -49,8 +49,8 @@ def main():
     OUTPUT = parser.parse_args().output_dir
     if OUTPUT.exists():
         raise FileExistsError(f'Refusing to overwrite validation run: {OUTPUT}')
-    if v.RULES_VERSION != '6':
-        raise ValueError('This validation report targets rules version 6')
+    if v.RULES_VERSION not in ('6', '6.1', '6.2'):
+        raise ValueError('This validation runner supports allocation rules 6, 6.1 and 6.2')
     protected = [p for p in Path('data/processed').rglob('*') if p.is_file()]
     protected += [p for p in (ROOT/'processed').rglob('*') if p.is_file()]
     protected += [SOURCE, SANITIZER, Path('src/ascot/sanitize_sun_jnl.py'), Path(v.__file__)]
@@ -87,13 +87,14 @@ def main():
     allocation_path = canonical/'aic_ims_allocations.csv'
     transactions, allocations, sun = v.read_csv(transaction_path), v.read_csv(allocation_path), v.read_csv(SUN)
     assert len(transactions) == 136 and len(allocations) == 151
-    assert sum(bool(v.clearing_dates(p)) for p in transactions) == 117
+    assert sum(bool(v.clearing_dates(p)) for p in transactions) == 117  # Actual-date evidence only.
     assert all(str(p['source_row']) != '154' for p in transactions)
     # Check fresh normalization against previously validated canonical data.
     previous_canonical = ROOT/'processed'/SOURCE.stem
     assert transactions == v.read_csv(previous_canonical/'aic_ims_transactions.csv')
     assert allocations == v.read_csv(previous_canonical/'aic_ims_allocations.csv')
     results = v.verify_transactions(transactions, sun, allocations)
+    assert sum(r['sun_eligible'] for r in results) == 117  # This workbook contains no blank statuses.
     v.export_results(OUTPUT/'verification', results, sun, [SOURCE, transaction_path, allocation_path, SUN])
     historical_paths = [Path('data/processed/aic_ims_all_months_transactions.csv'),
                         Path('data/processed/aic_ims_all_months_allocations.csv')]

@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 from pathlib import Path
 
-from .verify_ims_sun import (aic_population, allocation_candidates, clearing_dates,
+from .verify_ims_sun import (aic_population, allocation_candidates, sun_eligibility,
                              close_amount, identity, identity_evidence, money,
                              payment_agrees, read_csv, row_key, RULES_VERSION)
 
@@ -18,9 +18,13 @@ from .verify_ims_sun import (aic_population, allocation_candidates, clearing_dat
 def inspect(parents, allocations, sun):
     by_id = {p['transaction_id']: p for p in parents}
     population = aic_population(sun)
+    linked = defaultdict(list)
+    for a in allocations:
+        linked[a['transaction_id']].append(a)
+    eligible = {tid: sun_eligibility(p, linked[tid])[0] for tid, p in by_id.items()}
     report = {}
     for period in sorted({p['accounting_period'] for p in parents}):
-        lines = [a for a in allocations if a['accounting_period'] == period and clearing_dates(by_id[a['transaction_id']])]
+        lines = [a for a in allocations if a['accounting_period'] == period and eligible[a['transaction_id']]]
         pool = [s for s in population if s['accounting_period'] == period]
         counts = Counter(); claims = defaultdict(list); splits = []; repeats = []
         positions = []; previous = {}
@@ -79,7 +83,7 @@ def main():
     parser.add_argument('--ims',type=Path,default=Path('data/processed/aic_ims_all_months_transactions.csv'))
     parser.add_argument('--allocations',type=Path,default=Path('data/processed/aic_ims_all_months_allocations.csv'))
     parser.add_argument('--sun-dir',type=Path,default=Path('data/processed/sun_jnl'))
-    parser.add_argument('--output-dir',type=Path,default=Path('data/processed/verification/ims_sun_allocation_inspection'))
+    parser.add_argument('--output-dir',type=Path,default=Path('data/processed/verification/ims_sun_allocation_inspection_v' + RULES_VERSION.replace('.', '_')))
     args=parser.parse_args(); files=sorted(args.sun_dir.glob('sun_jnl_????-??.csv'))
     paths=[args.ims,args.allocations,*files]
     report=inspect(read_csv(args.ims),read_csv(args.allocations),[s for f in files for s in read_csv(f)])

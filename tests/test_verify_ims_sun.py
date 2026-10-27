@@ -10,7 +10,7 @@ from src.ascot.verify_ims_sun import (
 
 
 def ims(tid='I1', amount='-100', **changes):
-    row = dict(transaction_id=tid, accounting_period='2026-07', source_workbook='ims.xlsx',
+    row = dict(transaction_id=tid, row_kind='source_transaction', accounting_period='2026-07', source_workbook='ims.xlsx',
                source_sheet='AIC IMS', source_row='3', source_signed_amount=amount,
                transaction_datetime='2026-07-01', source_description='Vendor, Inc.',
                cleared_status='cleared', cleared_dates='2026/07/03', date_cleared_raw='2026/07/03',
@@ -264,11 +264,16 @@ def test_historical_allocation_witnesses_and_conservation():
                 assert key not in used
                 used.add(key); s=lookup[key]
                 assert s['company']=='AIC' and s['bank_account_code']=='13012085'
-                assert s['account_code']==a['ims_allocation']['account']
+                assert s['account_code']==a['matching_account']
+                if a['derived_account_from_parent'] is not None:
+                    assert not a['ims_allocation']['account']
+                    assert a['matching_account']==r['ims_source']['account_raw']
+                    assert a['matching_method']=='CONTROLLED_PARENT_ACCOUNT_INHERITANCE'
+                    assert a['invoice_context_status']=='RESOLVED'
                 assert s['cost_center']==a['ims_allocation']['cost_center']
                 total+=Decimal(s['amount'])
             assert abs(total-Decimal(a['ims_allocation']['allocation_amount_numeric']))<=PRECISION_TOLERANCE
-    assert sum(s['fully_supported_parents'] for s in summarize(results))==171
+    assert sum(s['fully_supported_parents'] for s in summarize(results))==172
 
 
 def test_allocation_period_must_agree_with_parent():
@@ -305,3 +310,332 @@ def test_review_export_excludes_not_applicable(tmp_path):
     export_results(tmp_path,results,[],[])
     rows=[json.loads(s) for s in (tmp_path/'human_review_required.jsonl').read_text().splitlines()]
     assert [r['ims_transaction_id'] for r in rows] == ['I2']
+
+
+@pytest.mark.parametrize('raw', ['', None, '  '])
+def test_truly_blank_date_is_eligible_without_inventing_dates(raw):
+    r, = run([ims(cleared_status='blank', cleared_dates='', date_cleared_raw=raw)])
+    assert r['sun_eligible'] and r['sun_support_status'] == SUPPORTED
+    assert r['sun_eligibility_basis'] == 'TRULY_BLANK_DATE_CLEARED'
+    assert not r['ims_source']['cleared_dates']
+    assert r['ims_internal_control']['status'] == NOT_APPLICABLE
+    assert r['ims_internal_control']['reason_code'] is None
+
+
+@pytest.mark.parametrize('status', ['outstanding', 'returned', 'same_month_void', 'void_reference', 'other_text', ''])
+def test_empty_raw_field_does_not_override_explicit_noneligible_status(monkeypatch, status):
+    import src.ascot.verify_ims_sun as module
+    def forbidden(*args): pytest.fail('Excluded status entered SUN matching')
+    monkeypatch.setattr(module, 'allocation_candidates', forbidden)
+    r, = run([ims(cleared_status=status, cleared_dates='', date_cleared_raw='')])
+    assert not r['sun_eligible'] and r['sun_support_status'] == NOT_APPLICABLE
+
+
+@pytest.mark.parametrize('raw,dates', [('Outstanding ACH',''), ('RETURNED 4/28/26',''),
+    ('Same Month Void',''), ('other explicit text',''), ('2026/07/03',''), ('','2026/07/03'), ('','invalid'), (0,''), (False,'')])
+def test_inconsistent_blank_status_never_bypasses_raw_evidence(raw, dates):
+    r, = run([ims(cleared_status='blank', cleared_dates=dates, date_cleared_raw=raw)])
+    assert not r['sun_eligible'] and not r['sun_evidence_attempted']
+
+
+@pytest.mark.parametrize('changes', [dict(row_kind='void_transaction'), dict(method='V'),
+    dict(source_description='Void'), dict(source_signed_amount='0'), dict(source_signed_amount='invalid'),
+    dict(row_kind='allocation_or_supplemental')])
+def test_blank_requires_normal_ims_source_transaction(changes):
+    r, = run([ims(cleared_status='blank', cleared_dates='', date_cleared_raw='', **changes)])
+    assert not r['sun_eligible']
+    assert r['sun_exclusion_reason'] == 'BLANK_DATE_CLEARED_NOT_NORMAL_TRANSACTION'
+
+
+@pytest.mark.parametrize('lines', [[], [allocation(account='')], [allocation(cost_center='')],
+                                  [allocation(allocation_amount_numeric='invalid')]])
+def test_blank_requires_at_least_one_usable_linked_allocation(lines):
+    r, = run([ims(cleared_status='blank', cleared_dates='', date_cleared_raw='')], lines=lines)
+    assert not r['sun_eligible']
+    assert r['sun_exclusion_reason'] == 'BLANK_DATE_CLEARED_WITHOUT_USABLE_ALLOCATIONS'
+
+
+def test_blank_inherited_normal_transaction_supported():
+    r, = run([ims(cleared_status='blank', cleared_dates='', date_cleared_raw='',
+                  row_kind='source_transaction_inherited_metadata')])
+    assert r['sun_support_status'] == SUPPORTED
+
+
+def test_blank_partial_population_cannot_skip_unusable_allocations(tmp_path):
+    r, = run([ims(cleared_status='blank', cleared_dates='', date_cleared_raw='')],
+             lines=[allocation(amount='60'), allocation('A2',amount='40',account='')],
+             evidence=[sun(amount='60')])
+    assert r['sun_eligible'] and r['sun_support_status'] == REVIEW
+    assert 'PARTIAL_ALLOCATION_SUPPORT' in r['reason_codes']
+    export_results(tmp_path,[r],[sun(amount='60')],[])
+    assert not read_csv(tmp_path/'aic_ims_backup_updates.csv')
+
+
+def test_blank_still_requires_net_zero_and_unchanged_payment_policy():
+    r, = run([ims(amount='-101',cleared_status='blank',cleared_dates='',date_cleared_raw='')])
+    assert r['sun_eligible'] and r['reason_codes'] == ['INTERNAL_ALLOCATION_NET_FAILURE']
+    r, = run([ims(cleared_status='blank',cleared_dates='',date_cleared_raw='')],evidence=[sun(payment_type_raw='Wire')])
+    assert r['sun_eligible'] and r['reason_codes'] == ['PAYMENT_TYPE_CONFLICT']
+
+
+def test_blank_and_cleared_claims_share_two_pass_reuse_audit():
+    parents=[ims(),ims('I2',cleared_status='blank',cleared_dates='',date_cleared_raw='')]
+    lines=[allocation(),allocation('A2','I2')]
+    results=run(parents,lines=lines)
+    assert all(r['sun_eligible'] and 'SUN_ROW_REUSE_CONFLICT' in r['reason_codes'] for r in results)
+    assert all(not r['matched_sun_rows'] for r in results)
+    assert {r['ims_transaction_id']:r for r in results} == {r['ims_transaction_id']:r for r in run(parents[::-1],lines=lines[::-1])}
+
+
+def test_inspection_uses_same_blank_eligibility_gate():
+    from src.ascot.inspect_ims_sun_allocations import inspect
+    p=ims(cleared_status='blank',cleared_dates='',date_cleared_raw='')
+    assert inspect([p],[allocation()],[sun()])['2026-07']['counts']['allocations'] == 1
+    p['cleared_status']='outstanding'
+    assert inspect([p],[allocation()],[sun()])['2026-07']['counts'].get('allocations',0) == 0
+
+
+def test_blank_eligibility_and_manifest_export(tmp_path):
+    r, = run([ims(cleared_status='blank',cleared_dates='',date_cleared_raw='')])
+    export_results(tmp_path,[r],[sun()],[])
+    assert len(read_csv(tmp_path/'aic_ims_backup_updates.csv')) == 1
+    manifest=json.loads((tmp_path/'verification_manifest.json').read_text())
+    assert manifest['rules_version']=='6.2' and 'truly empty' in manifest['eligibility']
+    assert summarize([r])[0]['sun_eligibility_basis_counts'] == {'TRULY_BLANK_DATE_CLEARED':1}
+
+
+def test_blank_requires_original_field_provenance():
+    p=ims(cleared_status='blank',cleared_dates='',date_cleared_raw='')
+    del p['date_cleared_raw']
+    r, = run([p])
+    assert not r['sun_eligible']
+
+
+def invoice_siblings(payment='ACH'):
+    parents=[ims(amount='-101',payment_type=payment)]
+    lines=[allocation(amount='100'),allocation('A2',amount='1',account='200',source_row='4',allocation_position='supplemental_row')]
+    evidence=[sun('6','100',total_amount='101.00'),sun('7','1',account_code='200',total_amount='101.00'),
+              sun('8','1',account_code='200',transaction_reference='other-invoice',total_amount='999'),
+              sun('9','998',account_code='300',transaction_reference='other-invoice',total_amount='999')]
+    return parents,lines,evidence
+
+
+def invoice_inheritance():
+    parents=[ims()]
+    lines=[allocation(amount='60'),allocation('A2',amount='40',account='',cost_center='ENGU',source_row='4',allocation_position='supplemental_row')]
+    evidence=[sun('6','60',total_amount='100'),sun('7','40',cost_center='ENGU',total_amount='100')]
+    return parents,lines,evidence
+
+
+def test_sibling_coherent_total_and_reference_resolves_fee():
+    parents,lines,evidence=invoice_siblings()
+    r,=run(parents,evidence,lines)
+    principal,fee=r['allocations']
+    assert r['sun_support_status']==SUPPORTED
+    assert fee['matching_method']=='SIBLING_CONCUR_INVOICE_CONTEXT'
+    assert [ref['source_row'] for ref in fee['matched_sun_rows']]==['7']
+    assert len(fee['candidate_combinations'])==2  # All original rivals remain auditable.
+    assert len([c for c in fee['active_candidate_combinations'] if c['vendor_agrees']])==1
+    assert fee['invoice_context_evidence']['anchor_allocation_ids']==['A1']
+    assert {s['source_row'] for s in fee['invoice_context_evidence']['sun_rows']}=={'6','7'}
+    assert fee['invoice_context_evidence']['sun_rows'][0]['total_amount_raw']=='101.00'
+    assert Decimal(fee['invoice_context_evidence']['total_amount_decimal'])==Decimal('101')
+
+
+@pytest.mark.parametrize('change', ['different_total','different_reference','nonreconciling_amounts',
+    'missing_total','missing_reference','different_paid_date','different_payment_context','invalid_total'])
+def test_sibling_rejects_incoherent_native_invoice(change):
+    parents,lines,evidence=invoice_siblings()
+    if change=='different_total': evidence[1]['total_amount']='999'
+    elif change=='different_reference': evidence[1]['transaction_reference']='wrong-invoice'
+    elif change=='nonreconciling_amounts': evidence[0]['total_amount']=evidence[1]['total_amount']='102'
+    elif change=='missing_total': evidence[1].pop('total_amount')
+    elif change=='missing_reference': evidence[1]['transaction_reference']=''
+    elif change=='different_paid_date': evidence[1]['paid_date']='2026-07-03'
+    elif change=='different_payment_context': evidence[1]['payment_type_raw']='Wire'
+    elif change=='invalid_total': evidence[1]['total_amount']='NaN'
+    r,=run(parents,evidence,lines)
+    assert r['sun_support_status']==REVIEW
+    assert not r['allocations'][1].get('candidate_resolution_method')
+    assert not r['allocations'][1]['matched_sun_rows']
+
+
+def test_sibling_two_fee_candidates_within_same_coherent_invoice_stay_ambiguous():
+    parents,lines,evidence=invoice_siblings()
+    evidence += [sun('10','1',account_code='200',total_amount='101.00'),
+                 sun('11','-1',account_code='200',total_amount='101.00')]
+    r,=run(parents,evidence,lines)
+    assert r['sun_support_status']==REVIEW
+    assert 'MULTIPLE_PLAUSIBLE_MATCHES' in r['allocations'][1]['reason_codes']
+
+
+def test_sibling_two_complete_invoices_do_not_supply_a_unique_anchor():
+    parents,lines,evidence=invoice_siblings()
+    evidence += [sun('10','100',transaction_reference='second-complete',total_amount='101'),
+                 sun('11','1',account_code='200',transaction_reference='second-complete',total_amount='101')]
+    r,=run(parents,evidence,lines)
+    assert r['sun_support_status']==REVIEW
+    assert all(not a.get('candidate_resolution_method') for a in r['allocations'])
+
+
+def test_sibling_context_preserves_payment_veto_after_fee_resolution():
+    parents,lines,evidence=invoice_siblings('Direct Debit')
+    r,=run(parents,evidence,lines)
+    assert r['reason_codes']==['PAYMENT_TYPE_CONFLICT']
+    assert r['allocations'][1]['candidate_resolution_method']=='SIBLING_CONCUR_INVOICE_CONTEXT'
+    assert r['allocations'][1]['invoice_context_status']=='RESOLVED'
+    assert all(not a['matched_sun_rows'] for a in r['allocations'])
+
+
+def test_sibling_context_rolls_back_when_anchor_evidence_is_reused():
+    parents,lines,evidence=invoice_siblings()
+    parents.append(ims('I2'));lines.append(allocation('A3','I2'))
+    results=run(parents,evidence,lines)
+    fee=results[0]['allocations'][1]
+    assert fee['invoice_context_status']=='WITHDRAWN_EVIDENCE_REUSE_CONFLICT'
+    assert fee['invoice_context_reuse_conflicts']
+    assert 'SUN_ROW_REUSE_CONFLICT' in fee['reason_codes']
+    assert len([c for c in fee['active_candidate_combinations'] if c['vendor_agrees']])==2
+    assert all(r['sun_support_status']==REVIEW for r in results)
+
+
+def test_context_rollback_reinstates_rivals_and_cascades_across_proofs():
+    parents,lines,evidence=invoice_siblings()
+    parents += [ims('I2',amount='-999'),ims('I3')]
+    lines += [allocation('B1','I2',amount='998',account='300'),allocation('B2','I2',amount='1',account='200'),allocation('C1','I3')]
+    results=run(parents,evidence,lines)
+    assert all(r['sun_support_status']==REVIEW for r in results)
+    assert results[0]['allocations'][1]['invoice_context_status']=='WITHDRAWN_EVIDENCE_REUSE_CONFLICT'
+    assert results[1]['allocations'][1]['invoice_context_status']=='WITHDRAWN_EVIDENCE_REUSE_CONFLICT'
+    assert all(not r['matched_sun_rows'] for r in results)
+
+
+def test_coherent_invoice_with_unrepresented_zero_line_cannot_justify_context():
+    parents,lines,evidence=invoice_siblings()
+    evidence.append(sun('10','0',account_code='400',total_amount='101'))
+    r,=run(parents,evidence,lines)
+    assert r['sun_support_status']==REVIEW
+    assert not r['allocations'][1].get('candidate_resolution_method')
+
+
+def test_sibling_context_never_repairs_parent_net_failure():
+    parents,lines,evidence=invoice_siblings();parents[0]['source_signed_amount']='-102'
+    r,=run(parents,evidence,lines)
+    assert 'INTERNAL_ALLOCATION_NET_FAILURE' in r['reason_codes']
+    assert not r['allocations'][1].get('candidate_resolution_method')
+
+
+def test_controlled_account_inheritance_preserves_original_and_export_provenance(tmp_path):
+    parents,lines,evidence=invoice_inheritance();original=deepcopy((parents,lines,evidence))
+    r,=run(parents,evidence,lines);child=r['allocations'][1]
+    assert (parents,lines,evidence)==original
+    assert r['sun_support_status']==SUPPORTED
+    assert child['ims_allocation']['account']==''
+    assert child['matching_account']==child['derived_account_from_parent']=='100'
+    assert child['matching_method']=='CONTROLLED_PARENT_ACCOUNT_INHERITANCE'
+    assert child['account_derivation']['original_account']==''
+    assert child['account_derivation']['parent_transaction_id']=='I1'
+    assert child['account_derivation']['parent_source_row']=='3'
+    export_results(tmp_path,[r],evidence,[])
+    rows=read_csv(tmp_path/'matched_sun_je_backup.csv');row=next(x for x in rows if x['ims_allocation_id']=='A2')
+    assert row['ims_account']=='' and row['matching_account']=='100' and row['derived_account_from_parent']=='100'
+    assert 'total_amount_raw' in row['matching_evidence']
+    assert len(read_csv(tmp_path/'aic_ims_backup_updates.csv'))==2
+
+
+@pytest.mark.parametrize('change',['nonblank_account','contradictory_sibling','missing_total','conflicting_total',
+    'conflicting_reference','nonreconciling_invoice','amount_mismatch','cost_center_mismatch','vendor_mismatch',
+    'net_failure','source_row_not_supplemental','parent_account_missing','source_workbook_mismatch'])
+def test_account_inheritance_strict_rejection_conditions(change):
+    parents,lines,evidence=invoice_inheritance()
+    if change=='nonblank_account':lines[1]['account']='other'
+    elif change=='contradictory_sibling':
+        parents[0]['source_signed_amount']='-125'
+        lines.append(allocation('A3',amount='25',account='200'))
+        evidence.append(sun('8','25',account_code='200',total_amount='125'))
+        evidence[0]['total_amount']=evidence[1]['total_amount']='125'
+    elif change=='missing_total':evidence[1].pop('total_amount')
+    elif change=='conflicting_total':evidence[1]['total_amount']='101'
+    elif change=='conflicting_reference':evidence[1]['transaction_reference']='other'
+    elif change=='nonreconciling_invoice':evidence[0]['total_amount']=evidence[1]['total_amount']='101'
+    elif change=='amount_mismatch':evidence[1]['amount']='39.99'
+    elif change=='cost_center_mismatch':evidence[1]['cost_center']='other'
+    elif change=='vendor_mismatch':evidence[1]['description']='other'
+    elif change=='net_failure':parents[0]['source_signed_amount']='-101'
+    elif change=='source_row_not_supplemental':lines[1]['allocation_position']='source_row'
+    elif change=='parent_account_missing':parents[0]['account_raw']=''
+    elif change=='source_workbook_mismatch':lines[1]['source_workbook']='unrelated.xlsx'
+    r,=run(parents,evidence,lines)
+    assert r['sun_support_status']==REVIEW
+    assert r['allocations'][1]['derived_account_from_parent'] is None
+    assert r['allocations'][1]['ims_allocation']['account']==lines[1]['account']
+    if change=='contradictory_sibling':assert 'CONTRADICTORY_LINKED_ACCOUNTS' in r['allocations'][1]['account_inheritance_diagnostics']
+
+
+def test_inheritance_does_not_choose_among_repeated_effective_account_matches():
+    parents,lines,evidence=invoice_inheritance()
+    evidence += [sun('8','40',cost_center='ENGU',total_amount='100'),sun('9','-40',cost_center='ENGU',total_amount='100')]
+    r,=run(parents,evidence,lines)
+    assert r['sun_support_status']==REVIEW
+    assert r['allocations'][1]['derived_account_from_parent'] is None
+
+
+def test_inheritance_is_withdrawn_if_any_invoice_row_is_competed_for():
+    parents,lines,evidence=invoice_inheritance()
+    parents.append(ims('I2',amount='-40'));lines.append(allocation('A3','I2',amount='40',cost_center='ENGU'))
+    results=run(parents,evidence,lines);child=results[0]['allocations'][1]
+    assert all(p['sun_support_status']==REVIEW for p in results)
+    assert child['derived_account_from_parent'] is None
+    assert child['invoice_context_status']=='WITHDRAWN_EVIDENCE_REUSE_CONFLICT'
+    assert 'SUN_ROW_REUSE_CONFLICT' in child['reason_codes']
+
+
+def test_new_rules_are_order_independent_and_do_not_admit_explicit_statuses():
+    parents,lines,evidence=invoice_inheritance()
+    assert run(parents,evidence,lines)==run(parents[::-1],evidence[::-1],lines[::-1])
+    parents[0]['cleared_status']='same_month_void'
+    r,=run(parents,evidence,lines)
+    assert r['sun_support_status']==NOT_APPLICABLE
+    assert all(a['derived_account_from_parent'] is None for a in r['allocations'])
+
+
+def test_missing_total_keeps_legacy_complete_reference_group_compatibility():
+    r,=run(evidence=[sun(amount='60'),sun('7','40')])
+    assert r['sun_support_status']==SUPPORTED
+    assert r['allocations'][0]['matching_method']=='COMPLETE_INVOICE_GROUP'
+    assert not r['allocations'][0].get('invoice_context_evidence')
+
+
+def test_different_reference_payment_day_bucket_stays_unsupported_even_with_totals():
+    r,=run(evidence=[sun(amount='60',total_amount='60'),sun('7','40',total_amount='40',transaction_reference='other')])
+    assert r['sun_support_status']==REVIEW and not r['matched_sun_rows']
+
+
+def test_present_total_requires_coherent_legacy_invoice_group_but_not_single_row():
+    rows=[sun(amount='60',total_amount='101'),sun('7','40',total_amount='101')]
+    r,=run(evidence=rows)
+    assert r['sun_support_status']==REVIEW
+    r,=run(evidence=[sun(total_amount='101')])
+    assert r['sun_support_status']==SUPPORTED  # Total is structural support, not a replacement accounting field.
+
+
+def test_native_invoice_may_cover_multiple_account_dimensions_in_one_parent():
+    parents,lines,evidence=invoice_siblings()
+    lines[1]['cost_center']='OTHER';evidence[1]['cost_center']='OTHER';evidence[2]['cost_center']='OTHER'
+    r,=run(parents,evidence,lines)
+    assert r['sun_support_status']==SUPPORTED
+    assert r['allocations'][1]['matching_method']=='SIBLING_CONCUR_INVOICE_CONTEXT'
+
+
+def test_historical_invoice_upgrade_loses_no_previously_supported_parents():
+    previous=Path('data/processed/verification/ims_to_sun_v6_1_rerun/verification_results.jsonl')
+    if not previous.exists():pytest.skip('Local pre-upgrade baseline unavailable')
+    before=[json.loads(line) for line in previous.read_text().splitlines()]
+    parents=read_csv('data/processed/aic_ims_all_months_transactions.csv')
+    lines=read_csv('data/processed/aic_ims_all_months_allocations.csv')
+    evidence=[r for f in sorted(Path('data/processed/sun_jnl').glob('sun_jnl_????-??.csv')) for r in read_csv(f)]
+    after=verify_transactions(parents,evidence,lines)
+    old={r['ims_transaction_id'] for r in before if r['sun_support_status']==SUPPORTED}
+    new={r['ims_transaction_id'] for r in after if r['sun_support_status']==SUPPORTED}
+    assert old<=new
+    assert new-old=={'IMS-2026-07-R5'}

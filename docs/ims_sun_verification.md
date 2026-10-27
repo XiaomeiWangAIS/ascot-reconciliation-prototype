@@ -1,3 +1,82 @@
+# Approved explicit Concur invoice rules — version 6.2
+
+Two rules are now **APPROVED / CURRENT PRODUCTION DESIGN**, based on (1) Codex empirical inspection, (2) the July positive-label benchmark, and (3) manual human review of the underlying Concur/SUN source followed by explicit production approval. No vendor, account, reference, source-row or July-specific exception is used.
+
+## Explicit native invoice evidence
+
+`Total Amount` is supporting structural evidence, never a replacement for allocation Amount + Account + Cost Center, vendor identity, or source provenance. A native invoice contains **all** same-file/sheet/period/vendor/Trans-Ref rows, across accounting dimensions. Every row must have the same finite Decimal Total Amount, the same valid paid date and nonempty raw payment context, USD/D evidence, and collectively reconcile to that Total Amount within the unchanged 0.00001 precision tolerance. The reference must be nonempty. Different totals, missing totals, incompatible dates or payment contexts invalidate this new inference. Do not partition inconsistent same-reference evidence into convenient subgroups.
+
+**Trans Ref alone is insufficient. Total Amount alone is insufficient.** Shared vendor/date or a coincidental sum is insufficient. No arbitrary subset search, nearest-row selection or payment-day batching is introduced. Native invoices may span multiple Accounts/Cost Centers; each IMS allocation must still match its own dimensions.
+
+The locked SUN sanitizer already normalizes `total_amount` using Decimal, serializes it as decimal text, and preserves original Excel values in `raw_values_json`. No sanitizer/schema change is necessary for the available source. Invoice evidence exports retain the canonical Total Amount text as received, its normalized Decimal text, raw source JSON and exact source file/sheet/row. The separately named `ConcurSUNNewJuly.xlsx` is unavailable in this workspace; no uninspected parser or guessed schema has been introduced.
+
+Missing Total Amount never invents an invoice total or enables these new rules. Exact allocation matching remains available. Legacy complete-reference/accounting-group behavior is retained when totals are absent; when a total is supplied, multirow reference groups require coherent native invoice evidence. Historical regression checks confirm no previously supported parent is lost.
+
+## SIBLING_CONCUR_INVOICE_CONTEXT
+
+A parent with multiple linked allocations can use a unique pre-inference accounting/vendor match as an invoice anchor. An anchor is unique before payment-policy evaluation; a payment conflict is still enforced afterward. For a candidate native invoice containing that anchor, enumerate **all** linked parent allocations with candidates in that invoice. Each must have exactly one candidate within it, satisfy its own Amount/Account/Cost Center/vendor checks, use disjoint SUN rows, and collectively cover the complete invoice and reconcile to its Total Amount. The entire parent must also pass the final internal allocation-net control. No subset of competing IMS claims or SUN rows is chosen to force agreement.
+
+An otherwise ambiguous sibling is resolved only if exactly one complete anchored invoice interpretation survives. Retain original candidates under `candidate_combinations`, active candidates separately under `active_candidate_combinations`, the explicit `candidate_resolution_method`, `invoice_context_status`, complete `invoice_context_evidence`, anchor IDs and allocation-to-SUN mappings. Supported siblings receive matching method `SIBLING_CONCUR_INVOICE_CONTEXT`. Context can resolve identity without passing the separate payment check; Louisiana therefore remains review under Direct Debit versus ACH enforcement.
+
+## CONTROLLED_PARENT_ACCOUNT_INHERITANCE
+
+A genuinely blank Account on an already-linked `supplemental_row` allocation may use its populated parent Account only as a **derived matching attribute**. The allocation must retain matching parent transaction/workbook/sheet provenance. Every populated linked Account must agree with the parent; nonblank Accounts are never overwritten. At least one original uniquely matched allocation must anchor the invoice.
+
+For inheritance, the complete parent allocation population must map uniquely and disjointly to one coherent native invoice. Every relevant SUN Account must equal the parent Account; each allocation Amount, Cost Center and vendor must agree. Blank children's effective-account candidates must themselves be unique, with no competing complete interpretation. The invoice total must equal the normal signed source target, every invoice row must be covered, and source signed amount plus all original linked Amounts must net to zero. Missing dimensions, contradictions, incomplete groups, ambiguity or reuse prohibit inheritance.
+
+`ims_allocation.account` remains the original source value. `matching_account` and `derived_account_from_parent` carry the matching attribute. `account_derivation` preserves original/derived values, parent transaction/source row, method and invoice ID. `account_inheritance_diagnostics` records rejected derivations. The raw workbook and canonical sanitizer outputs are never edited. Supported derived children use matching method `CONTROLLED_PARENT_ACCOUNT_INHERITANCE`; JE exports show both original and matching Accounts.
+
+## Reuse, policy and final completion
+
+Native invoice association does not authorize shared SUN evidence across independent claims. All active vendor-consistent candidates, including payment-conflicting candidates, enter two-pass reuse auditing. If any required invoice row is contested, withdraw every dependent inference, restore original competing candidates, and reserve unresolved inferred claims. Repeat withdrawals to a fixed point so a reused anchor cannot indirectly authorize a sibling or release evidence to a greedy winner. Results preserve contextual reuse conflicts and complete invoice provenance. This is a finite dependency audit, not bounded subset search.
+
+Eligibility remains version 6.1: valid cleared/multiple-cleared-dates OR an explicitly authorized truly blank Date Cleared normal parent with usable linked allocations. Explicit outstanding/returned/Same Month Void/void-reference/other business statuses remain excluded. Same Month Void remains IMS-internal only. Exact IMS/SUN date equality is not required.
+
+**Payment policy is unchanged. Direct Debit → ACH remains PENDING ASCOT CONFIRMATION.** Invoice context is evaluated before, and cannot bypass, that policy. **Category-2 payment-day batching across different invoice references remains DIAGNOSTIC ONLY.** Final full-parent support still requires every linked allocation to be supported and the complete signed-source-plus-Amounts net-zero check to pass. Only fully supported parents authorize Backup proposals and JE evidence exports.
+
+## Rerun and audit locations
+
+Versioned outputs preserve earlier results and the manual review workbook:
+
+- Full historical Jan–Jul: `data/processed/verification/ims_to_sun_v6_2/`.
+- July workbook validation: `data/validation/new_july_2026/processed/allocation_v6_2/`.
+- Benchmark/before-after/ablations: `data/validation/july_concur_benchmark/processed/approved_invoice_rules_v6_2_final/`.
+- Comparison runner: `data/validation/july_concur_benchmark/evaluate_invoice_rules.py`.
+
+The benchmark stays positive-only with 73 complete parent populations and three partial labels; precision is not identifiable. The approved rules do not attempt to force incomplete parents or separate-reference payment buckets through. See the version-6.2 approval/rerun report for exact effects and tests.
+
+---
+
+## Historical version 6.1 specification (eligibility remains current)
+
+# IMS-to-SUN eligibility correction — rules version 6.1
+
+The current SUN eligibility rule is **actual cleared date(s) OR a truly blank Date Cleared field**, provided a blank-date record is otherwise a normal IMS source transaction with usable linked allocations. Date Cleared logic has not been removed. This correction supersedes only the dated-only eligibility statements in the historical version-6 and version-5 specifications retained below. Allocation accounting matching and other controls remain unchanged.
+
+| Canonical status | SUN eligibility |
+|---|---|
+| `cleared` | Eligible when existing actual-date validation passes |
+| `multiple_cleared_dates` | Eligible when existing actual-date validation passes |
+| `blank` | Eligible when raw Date Cleared and normalized dates are genuinely empty, the parent is normal, and linked usable allocations exist |
+| `outstanding`, `returned`, `same_month_void`, `void_reference`, other explicit non-date text | Ineligible; a blank-looking normalized date field cannot override explicit business status |
+| Missing/invalid normalized status or malformed date evidence | Ineligible; do not reinterpret as `blank` |
+
+“Truly blank” requires canonical status `blank` and preserved raw `date_cleared_raw` equal to null/empty/whitespace, with no normalized date tokens. Missing raw provenance, numeric zero, booleans, actual date text or explicit business text cannot enter through the blank path. The locked sanitizer already distinguishes `blank` from explicit status text; it is unchanged.
+
+A normal blank-date parent has canonical row kind `source_transaction` or `source_transaction_inherited_metadata`, a finite nonzero signed source amount, and is not a void source record (`method=V` or explicit `Void` source description). A usable allocation has a finite numeric Amount and populated Account and Cost Center, linked to that parent. At least one such line permits candidate generation; **all** linked lines remain required for final support, including invalid companion lines. Blank-date records without normal source structure or any usable allocation remain excluded with explicit `BLANK_DATE_CLEARED_NOT_NORMAL_TRANSACTION` or `BLANK_DATE_CLEARED_WITHOUT_USABLE_ALLOCATIONS` reasons. Nothing is silently inferred or repaired.
+
+The new `sun_eligibility_basis` records `ACTUAL_CLEARED_DATES` or `TRULY_BLANK_DATE_CLEARED`. For blank dates, the actual-clearing internal control is `NOT_APPLICABLE`, method `BLANK_DATE_CLEARED_NO_ACTUAL_DATE_EVIDENCE`; it neither invents clearing evidence nor fails a transaction solely for lacking a date. Summary and manifest preserve eligibility basis and exclusions separately from final SUN support.
+
+Blank-date parents face the same Amount + Account + Cost Center matching, vendor triangulation, explicit invoice grouping, payment/check enforcement, two-pass reuse audit, all-allocation support requirement and final signed-source-plus-allocations net-zero check. Blank-date claims compete with dated claims in the same reuse pass. Same Month Void remains IMS-internal only. Exact IMS/SUN date equality remains unnecessary.
+
+New outputs use `data/processed/verification/ims_to_sun_v6_1/`; allocation inspection uses `data/processed/verification/ims_sun_allocation_inspection_v6_1/`. The July validation rerun is under `data/validation/new_july_2026/processed/allocation_v6_1_confirmed/`. Existing version-6 outputs and the manual residual-review workbook remain untouched.
+
+Historical Jan–Jul and July validation canonical populations contain **zero** `blank` statuses, so eligible populations and all parent/allocation outcomes remain unchanged: Jan–Jul 171 supported / 731 eligible, 560 residual parents; July 55 supported / 117 eligible, 62 residual parents. Synthetic tests exercise truly blank success, explicit-status exclusions, inconsistent blank evidence, source normality, missing allocations, partial support, net failure, payment conflicts, export gating and competition with dated claims. Full suite after this correction: **118 passed**.
+
+---
+
+## Historical version 6 specification — dated-only eligibility superseded by 6.1
+
 # IMS-to-SUN supporting evidence: rules version 6
 
 SUN JNL (“Paid Invoices for SUN JNL”) is a Concur-derived supporting source with known extraction errors outside this project's remediation scope. SUN is not absolute accounting truth. `SUPPORTED` means reliable SUN supporting evidence was found; it does not independently prove accounting correctness. Missing support does not establish an IMS error. All unresolved eligible parents join one residual human-review population, retaining detailed reasons.

@@ -20,7 +20,7 @@ REVIEW = 'HUMAN_REVIEW_REQUIRED'
 # This reconciles precision noise, never a cent-level discrepancy.
 PRECISION_TOLERANCE = Decimal('0.00001')
 AIC_ACCOUNT = ('AIC', 'AIC Disbursements (2693)', '13012085')
-RULES_VERSION = '6'
+RULES_VERSION = '6.2'
 
 
 def identity(value):
@@ -61,6 +61,47 @@ def clearing_dates(row):
     return dates
 
 
+def truly_blank_date_cleared(row):
+    """Require canonical blank status AND genuinely empty source/date fields.
+
+    Missing/invalid normalized statuses and explicit text are never a blank.
+    """
+    def empty(value):
+        return value is None or (isinstance(value, str) and not value.strip())
+    return (row.get('cleared_status') == 'blank' and 'date_cleared_raw' in row
+            and empty(row.get('date_cleared_raw')) and empty(row.get('cleared_dates')))
+
+
+def sun_eligibility(row, allocations):
+    """Return (eligible, basis, exclusion); eligibility is not final support.
+
+    Actual-date behavior is unchanged. Blank dates require a normal canonical
+    source transaction with a finite nonzero signed amount and at least one
+    usable linked allocation. Once admitted, ALL allocations must still pass
+    support and parent completeness, including missing/invalid companion lines.
+    """
+    if clearing_dates(row):
+        return True, 'ACTUAL_CLEARED_DATES', None
+    if truly_blank_date_cleared(row):
+        signed = money(row.get('source_signed_amount'))
+        normal = (row.get('row_kind') in ('source_transaction', 'source_transaction_inherited_metadata')
+                  and signed is not None and signed != 0
+                  and identity(row.get('method')) != 'v'
+                  and identity(row.get('source_description')) != 'void')
+        if not normal:
+            return False, None, 'BLANK_DATE_CLEARED_NOT_NORMAL_TRANSACTION'
+        usable = any(a.get('transaction_id') == row['transaction_id']
+                     and money(a.get('allocation_amount_numeric')) is not None
+                     and str(a.get('account') or '').strip()
+                     and str(a.get('cost_center') or '').strip() for a in allocations)
+        if not usable:
+            return False, None, 'BLANK_DATE_CLEARED_WITHOUT_USABLE_ALLOCATIONS'
+        return True, 'TRULY_BLANK_DATE_CLEARED', None
+    exclusion = ('SAME_MONTH_VOID_INTERNAL_CONTROL_ONLY' if row.get('cleared_status') == 'same_month_void'
+                 else 'DATE_CLEARED_MISSING_OR_INVALID')
+    return False, None, exclusion
+
+
 def ims_preverification(ims_rows):
     """Run IMS-only controls before candidate generation; exact void netting."""
     controls, groups = {}, defaultdict(list)
@@ -70,6 +111,12 @@ def ims_preverification(ims_rows):
             signed = money(row.get('source_signed_amount'))
             key = (row['accounting_period'], abs(signed) if signed is not None else tid)
             groups[key].append(row)
+        elif truly_blank_date_cleared(row):
+            # No actual clearing evidence is asserted or required for this
+            # newly permitted population. Normality/allocation gates are
+            # evaluated independently by sun_eligibility().
+            controls[tid] = dict(status='NOT_APPLICABLE',
+                                 method='BLANK_DATE_CLEARED_NO_ACTUAL_DATE_EVIDENCE', reason_code=None)
         else:
             passed = bool(clearing_dates(row))
             controls[tid] = dict(status='PASSED' if passed else 'FAILED',
@@ -161,7 +208,13 @@ def allocation_candidates(parent, allocation, population):
         if ref and identity(r.get('description')):
             groups[(r['source_file'], r['source_sheet'], identity(r['description']), ref)].append(r)
     candidates = [[r] for r in accounting if close_amount(money(r.get('amount')), amount)]
+    coherent = {row_key(r) for invoice in native_concur_invoices(pool) for r in invoice['sun_rows']}
     for rows in groups.values():
+        # Preserve reference-group compatibility only when Total Amount is
+        # absent. A supplied total must establish a coherent complete invoice.
+        has_total = any(r.get('total_amount') is not None and str(r.get('total_amount')).strip() for r in rows)
+        if has_total and any(row_key(r) not in coherent for r in rows):
+            continue
         values = [money(r.get('amount')) for r in rows]
         if len(rows) > 1 and all(v is not None for v in values) and close_amount(sum(values, Decimal(0)), amount):
             candidates.append(rows)
@@ -185,6 +238,223 @@ def allocation_candidates(parent, allocation, population):
     return [], 'AMOUNT_ACCOUNT_COST_CENTER_CONFLICT' if conflicts else 'NO_SUN_SUPPORT'
 
 
+def native_concur_invoices(population):
+    """Complete explicit invoices, never reference-only or payment-day buckets.
+
+    Do not split a reused reference by total/date to manufacture coherence:
+    every row for one file/sheet/period/vendor/reference must agree. A missing
+    optional Total Amount produces no inference; legacy candidates are intact.
+    """
+    buckets = defaultdict(list)
+    for row in population:
+        vendor = identity(row.get('description'))
+        reference = str(row.get('transaction_reference') or '').strip()
+        if vendor and reference:
+            buckets[(row['source_file'], row['source_sheet'], row['accounting_period'], vendor, reference)].append(row)
+    invoices = []
+    for key, rows in sorted(buckets.items()):
+        totals = [money(row.get('total_amount')) for row in rows]
+        amounts = [money(row.get('amount')) for row in rows]
+        dates = [parsed_date(row.get('paid_date')) for row in rows]
+        payments = {str(row.get('payment_type_raw') or '').strip() for row in rows}
+        if (len(rows) < 2 or any(value is None for value in totals + amounts + dates)
+                or len(set(totals)) != 1 or len(set(dates)) != 1 or len(payments) != 1 or '' in payments
+                or any(row.get('currency') != 'USD' or row.get('debit_credit') != 'D' for row in rows)):
+            continue
+        total = totals[0]
+        actual = sum(amounts, Decimal(0))
+        if not close_amount(actual, total):
+            continue
+        invoice_id = hashlib.sha256(json.dumps([*key, str(total)], ensure_ascii=False).encode()).hexdigest()[:20]
+        evidence = []
+        for row in rows:
+            evidence.append(dict(**source_ref(row), amount=row['amount'], account=row.get('account_code'),
+                cost_center=row.get('cost_center'), vendor=row.get('description'),
+                transaction_reference=row.get('transaction_reference'), paid_date=row.get('paid_date'),
+                payment_type_raw=row.get('payment_type_raw'),
+                total_amount_raw=row.get('total_amount_raw', row.get('total_amount')),
+                total_amount_decimal=str(money(row.get('total_amount'))),
+                raw_values_json=row.get('raw_values_json')))
+        invoices.append(dict(invoice_id=invoice_id, accounting_period=key[2], vendor_identity=key[3],
+                             transaction_reference=key[4], total_amount_decimal=str(total),
+                             sun_amount_sum=str(actual), sun_rows=evidence))
+    return invoices
+
+
+def _candidate_key(candidate):
+    return tuple(sorted(row_key(ref) for ref in candidate['sun_rows']))
+
+
+def _blank_account(value):
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def concur_invoice_plans(parent, records, population, invoices):
+    """Prove context before resolving candidates; no assignment/subset search.
+
+    Each invoice must have a unique pre-inference accounting/vendor anchor.
+    ALL parent allocations with evidence in that invoice must map uniquely,
+    disjointly and cover the entire invoice. Inheritance additionally requires
+    the entire parent to be this invoice and uniform parent/SUN Account.
+    """
+    plans = []
+    values = [money(r['ims_allocation'].get('allocation_amount_numeric')) for r in records]
+    signed = money(parent.get('source_signed_amount'))
+    net_ok = (bool(values) and signed is not None and all(value is not None for value in values)
+              and close_amount(signed + sum(values, Decimal(0)), Decimal(0)))
+    blanks = [r for r in records if _blank_account(r['ims_allocation'].get('account'))]
+    parent_account = parent.get('account_raw')
+    contradictory = not _blank_account(parent_account) and any(not _blank_account(r['ims_allocation'].get('account'))
+                        and r['ims_allocation']['account'] != parent_account for r in records)
+    for r in blanks:
+        diagnostics = r['account_inheritance_diagnostics']
+        if _blank_account(parent_account): diagnostics.append('PARENT_ACCOUNT_MISSING')
+        if contradictory: diagnostics.append('CONTRADICTORY_LINKED_ACCOUNTS')
+        if not net_ok: diagnostics.append('PARENT_ALLOCATION_NET_FAILURE')
+        if r['ims_allocation'].get('allocation_position') != 'supplemental_row':
+            diagnostics.append('NOT_LINKED_SUPPLEMENTAL_ALLOCATION')
+    if len(records) < 2 or not net_ok:
+        return plans
+    original = {r['ims_allocation_id']: [c for c in r['candidate_combinations'] if c['vendor_agrees']] for r in records}
+    anchors = {aid: choices[0] for aid, choices in original.items()
+               if len(choices) == 1 and choices[0]['valid_sun_fields']}
+    if not anchors:
+        for r in blanks: r['account_inheritance_diagnostics'].append('NO_UNIQUE_PRE_INFERENCE_ANCHOR')
+        return plans
+    effective = {}
+    for r in records:
+        a = r['ims_allocation']; aid = r['ims_allocation_id']
+        if not _blank_account(a.get('account')):
+            effective[aid] = original[aid]
+        elif (not _blank_account(parent_account) and not contradictory
+              and a.get('allocation_position') == 'supplemental_row'
+              and a.get('transaction_id') == parent['transaction_id']
+              and a.get('source_workbook') == parent.get('source_workbook')
+              and a.get('source_sheet') == parent.get('source_sheet')):
+            derived, _ = allocation_candidates(parent, dict(a, account=parent_account), population)
+            effective[aid] = [c for c in derived if c['vendor_agrees']]
+        else:
+            effective[aid] = []
+    for invoice in invoices:
+        if invoice['accounting_period'] != parent['accounting_period']:
+            continue
+        keys = {row_key(row) for row in invoice['sun_rows']}
+        invoice_anchors = [aid for aid, candidate in anchors.items() if set(_candidate_key(candidate)) <= keys]
+        if not invoice_anchors:
+            continue
+        mapping = {}; ambiguous = False
+        for r in records:
+            aid = r['ims_allocation_id']
+            inside = [c for c in effective[aid] if set(_candidate_key(c)) <= keys]
+            if len(inside) > 1:
+                ambiguous = True; break
+            if inside:
+                mapping[aid] = inside[0]
+        if ambiguous or len(mapping) < 2:
+            continue
+        selected = [key for c in mapping.values() for key in _candidate_key(c)]
+        if len(selected) != len(set(selected)) or set(selected) != keys:
+            continue
+        ims_total = sum((money(r['ims_allocation']['allocation_amount_numeric']) for r in records
+                         if r['ims_allocation_id'] in mapping), Decimal(0))
+        if not close_amount(ims_total, money(invoice['total_amount_decimal'])):
+            continue
+        derived_ids = [r['ims_allocation_id'] for r in blanks if r['ims_allocation_id'] in mapping]
+        if derived_ids:
+            # Account inference is only allowed for one complete parent invoice,
+            # with unique effective-account evidence for every blank child.
+            if (len(mapping) != len(records) or contradictory or _blank_account(parent_account)
+                    or any(row['account'] != parent_account for row in invoice['sun_rows'])
+                    or not close_amount(-signed, money(invoice['total_amount_decimal']))
+                    or any(len(effective[aid]) != 1 for aid in derived_ids)):
+                continue
+        context_ids = [aid for aid in mapping if len(original[aid]) > 1]
+        affected = sorted(set(derived_ids + context_ids))
+        if not affected:
+            continue
+        proof_id = parent['transaction_id'] + ':' + invoice['invoice_id']
+        evidence = dict(invoice, parent_transaction_id=parent['transaction_id'],
+                        parent_source_row=parent['source_row'], anchor_allocation_ids=sorted(invoice_anchors),
+                        participating_allocation_ids=sorted(mapping), ims_invoice_amount_sum=str(ims_total),
+                        allocation_sun_mapping={aid: candidate['sun_rows'] for aid, candidate in mapping.items()},
+                        parent_signed_amount=str(signed), parent_allocation_sum=str(sum(values, Decimal(0))))
+        plans.append(dict(proof_id=proof_id, mapping=mapping, affected_ids=affected,
+                          derived_ids=derived_ids, context_ids=context_ids, evidence=evidence))
+    proposals = defaultdict(list)
+    for plan in plans:
+        for aid in plan['affected_ids']: proposals[aid].append(plan)
+    # Apply no partial proof if a participant has a competing complete proof.
+    accepted = [plan for plan in plans if all(len(proposals[aid]) == 1 for aid in plan['affected_ids'])]
+    for r in blanks:
+        if not any(r['ims_allocation_id'] in plan['derived_ids'] for plan in accepted):
+            r['account_inheritance_diagnostics'].append(
+                'COMPETING_INVOICE_INTERPRETATIONS' if len(proposals[r['ims_allocation_id']]) > 1
+                else 'NO_UNIQUE_COHERENT_CONCUR_INVOICE')
+    return accepted
+
+
+def resolve_invoice_claims(records, plans):
+    """Monotone two-pass reuse audit with contextual dependency rollback.
+
+    A failed proof restores original rivals. Its inferred claims stay reserved
+    as unresolved evidence, so neither original nor inferred rivals win greedily.
+    There are at most len(plans) withdrawals; this is not bounded sum search.
+    """
+    by_id = {r['ims_allocation_id']: r for r in records}
+    affected = {aid: plan for plan in plans for aid in plan['affected_ids']}
+    blocked = set()
+    while True:
+        active = {}; claims = defaultdict(set)
+        for aid, r in by_id.items():
+            plan = affected.get(aid)
+            if plan and plan['proof_id'] not in blocked:
+                selected = plan['mapping'][aid]
+                active[aid] = [c for c in r['candidate_combinations'] if not c['vendor_agrees']] + [selected]
+            else:
+                active[aid] = r['candidate_combinations']
+            for c in active[aid]:
+                if c['vendor_agrees']:
+                    for key in _candidate_key(c): claims[key].add(aid)
+        for plan in plans:
+            if plan['proof_id'] in blocked:
+                for aid, candidate in plan['mapping'].items():
+                    for key in _candidate_key(candidate): claims[key].add(aid)
+        failed = {plan['proof_id'] for plan in plans if any(
+            claims[key] - {aid} for aid, candidate in plan['mapping'].items() for key in _candidate_key(candidate))}
+        new = failed - blocked
+        if not new:
+            break
+        blocked.update(new)
+    for aid, r in by_id.items():
+        r['active_candidate_combinations'] = active[aid]
+        plan = affected.get(aid)
+        if not plan:
+            continue
+        r['invoice_context_evidence'] = plan['evidence']
+        if plan['proof_id'] in blocked:
+            r['invoice_context_status'] = 'WITHDRAWN_EVIDENCE_REUSE_CONFLICT'
+            r['invoice_context_reuse_conflicts'] = [dict(
+                sun_row=dict(zip(('source_file', 'source_sheet', 'source_row'), key)),
+                expected_allocation_id=owner, competing_allocation_ids=sorted(claims[key] - {owner}))
+                for owner, candidate in plan['mapping'].items() for key in _candidate_key(candidate)
+                if claims[key] - {owner}]
+            r['reason_codes'].append('SUN_ROW_REUSE_CONFLICT')
+            if aid in plan['derived_ids']:
+                r['account_inheritance_diagnostics'].append('INVOICE_EVIDENCE_REUSE_CONFLICT')
+            continue
+        r['invoice_context_status'] = 'RESOLVED'
+        r['candidate_resolution_method'] = ('CONTROLLED_PARENT_ACCOUNT_INHERITANCE'
+            if aid in plan['derived_ids'] else 'SIBLING_CONCUR_INVOICE_CONTEXT')
+        if aid in plan['derived_ids']:
+            r['derived_account_from_parent'] = r['matching_account'] = plan['evidence']['sun_rows'][0]['account']
+            r['account_derivation'] = dict(method='CONTROLLED_PARENT_ACCOUNT_INHERITANCE',
+                original_account=r['ims_allocation'].get('account'),
+                derived_account=r['derived_account_from_parent'], parent_transaction_id=r['ims_transaction_id'],
+                parent_source_row=plan['evidence']['parent_source_row'], invoice_id=plan['evidence']['invoice_id'])
+            r['derived_candidate_combinations'] = [plan['mapping'][aid]]
+    return claims
+
+
 def verify_transactions(ims_rows, sun_rows, allocations):
     """Canonical allocations are required: never reconstruct them from Credit."""
     parents = {r['transaction_id']: r for r in ims_rows}
@@ -199,6 +469,10 @@ def verify_transactions(ims_rows, sun_rows, allocations):
         raise ValueError('Orphan IMS allocation')
     if any(r['accounting_period'] != parents[r['transaction_id']]['accounting_period'] for r in allocations):
         raise ValueError('Allocation accounting period disagrees with parent')
+    canonical_linked = defaultdict(list)
+    for a in allocations:
+        canonical_linked[a['transaction_id']].append(a)
+    eligibility = {tid: sun_eligibility(p, canonical_linked[tid]) for tid, p in parents.items()}
     controls, _ = ims_preverification(ims_rows)
     population = aic_population(sun_rows)
     linked = defaultdict(list)
@@ -206,38 +480,49 @@ def verify_transactions(ims_rows, sun_rows, allocations):
     by_aid = {}
     for a in sorted(allocations, key=lambda r: r['allocation_id']):
         p = parents[a['transaction_id']]
-        eligible = bool(clearing_dates(p))
+        eligible, basis, exclusion = eligibility[p['transaction_id']]
         r = dict(ims_allocation_id=a['allocation_id'], ims_transaction_id=p['transaction_id'],
                  accounting_period=p['accounting_period'], ims_allocation=a.copy(),
+                 sun_eligibility_basis=basis, sun_exclusion_reason=exclusion,
                  sun_support_status=REVIEW if eligible else NOT_APPLICABLE, reason_codes=[],
-                 candidate_combinations=[], matched_sun_rows=[], evidence_reuse_conflicts=[], search_complete=True)
+                 candidate_combinations=[], matched_sun_rows=[], evidence_reuse_conflicts=[], search_complete=True,
+                 matching_account=a.get('account'), derived_account_from_parent=None,
+                 account_inheritance_diagnostics=[])
         linked[p['transaction_id']].append(r)
         by_aid[a['allocation_id']] = r
         if not eligible:
             continue
         candidates, reason = allocation_candidates(p, a, population)
         r['candidate_combinations'] = candidates
-        # Vendor-inconsistent rows cannot represent this invoice. Payment and
-        # validity conflicts remain competing claims pending policy confirmation.
+        r['candidate_generation_reason'] = reason
+    invoices = native_concur_invoices(population)
+    plans = []
+    for tid, records in linked.items():
+        if eligibility[tid][0]:
+            plans.extend(concur_invoice_plans(parents[tid], records, population, invoices))
+    eligible_records = [r for r in by_aid.values() if eligibility[r['ims_transaction_id']][0]]
+    claims = resolve_invoice_claims(eligible_records, plans)
+    for r in eligible_records:
+        candidates = r['active_candidate_combinations']
         plausible = [c for c in candidates if c['vendor_agrees']]
-        for c in plausible:
-            for ref in c['sun_rows']:
-                claims[row_key(ref)].add(a['allocation_id'])
+        reason = None
         if not candidates:
-            r['reason_codes'] = [reason]
+            reason = r.get('candidate_generation_reason')
         elif not plausible:
-            r['reason_codes'] = ['VENDOR_INCONSISTENCY']
+            reason = 'VENDOR_INCONSISTENCY'
         elif len(plausible) > 1:
-            r['reason_codes'] = ['MULTIPLE_PLAUSIBLE_MATCHES']
+            reason = 'MULTIPLE_PLAUSIBLE_MATCHES'
         elif not plausible[0]['valid_sun_fields']:
-            r['reason_codes'] = ['INVALID_SUN_EVIDENCE']
+            reason = 'INVALID_SUN_EVIDENCE'
         elif not plausible[0]['payment_agrees']:
-            r['reason_codes'] = ['PAYMENT_TYPE_CONFLICT']
-        else:
+            reason = 'PAYMENT_TYPE_CONFLICT'
+        if reason:
+            r['reason_codes'].append(reason)
+        if len(plausible) == 1 and not reason and not r['reason_codes']:
             r.update(sun_support_status=SUPPORTED, matched_sun_rows=[dict(ref,
-                     ims_transaction_id=p['transaction_id'], ims_allocation_id=a['allocation_id'])
+                     ims_transaction_id=r['ims_transaction_id'], ims_allocation_id=r['ims_allocation_id'])
                      for ref in plausible[0]['sun_rows']],
-                     matching_method=plausible[0]['method'])
+                     matching_method=r.get('candidate_resolution_method', plausible[0]['method']))
     # Second pass includes all plausible claims, including unresolved claims.
     for key, owners in sorted(claims.items()):
         if len(owners) < 2:
@@ -247,11 +532,13 @@ def verify_transactions(ims_rows, sun_rows, allocations):
             r['evidence_reuse_conflicts'].append(dict(sun_row=dict(zip(
                 ('source_file', 'source_sheet', 'source_row'), key)),
                 competing_allocation_ids=sorted(owners-{aid})))
-            r['reason_codes'].append('SUN_ROW_REUSE_CONFLICT')
+            if 'SUN_ROW_REUSE_CONFLICT' not in r['reason_codes']:
+                r['reason_codes'].append('SUN_ROW_REUSE_CONFLICT')
             r.update(sun_support_status=REVIEW, matched_sun_rows=[])
     results = []
     for p in ims_rows:
-        tid = p['transaction_id']; eligible = bool(clearing_dates(p)); lines = linked[tid]
+        tid = p['transaction_id']; lines = linked[tid]
+        eligible, basis, exclusion = eligibility[tid]
         values = [money(r['ims_allocation'].get('allocation_amount_numeric')) for r in lines]
         signed = money(p.get('source_signed_amount'))
         total = sum(values, Decimal(0)) if values and all(v is not None for v in values) else None
@@ -265,10 +552,10 @@ def verify_transactions(ims_rows, sun_rows, allocations):
                 reasons.append('PARTIAL_ALLOCATION_SUPPORT')
         status = (SUPPORTED if lines and net_ok and all(r['sun_support_status'] == SUPPORTED for r in lines)
                   else REVIEW) if eligible else NOT_APPLICABLE
-        exclusion = None if eligible else ('SAME_MONTH_VOID_INTERNAL_CONTROL_ONLY' if p.get('cleared_status') == 'same_month_void' else 'DATE_CLEARED_MISSING_OR_INVALID')
         results.append(dict(rules_version=RULES_VERSION, ims_transaction_id=tid, accounting_period=p['accounting_period'],
                             ims_source=p.copy(), ims_internal_control=controls[tid], allocations=lines,
-                            sun_eligible=eligible, sun_evidence_attempted=eligible, sun_exclusion_reason=exclusion,
+                            sun_eligible=eligible, sun_eligibility_basis=basis,
+                            sun_evidence_attempted=eligible, sun_exclusion_reason=exclusion,
                             sun_support_status=status, sun_verification_status=status,
                             status=VERIFIED if status == SUPPORTED else REVIEW,
                             reason_codes=sorted(set(reasons)), reason_code=next(iter(sorted(set(reasons))), exclusion),
@@ -288,6 +575,11 @@ def summarize(results):
         summaries.append(dict(accounting_period=period, ims_source_transactions=len(rows),
                               sun_eligible_count=sum(r['sun_eligible'] for r in rows),
                               sun_excluded_count=sum(not r['sun_eligible'] for r in rows),
+                              sun_eligibility_basis_counts=dict(Counter(r['sun_eligibility_basis'] for r in rows if r['sun_eligible'])),
+                              sun_exclusion_reason_counts=dict(Counter(r['sun_exclusion_reason'] for r in rows if not r['sun_eligible'])),
+                              derived_account_count=sum(a.get('derived_account_from_parent') is not None for a in lines),
+                              invoice_context_resolution_counts=dict(Counter(a['candidate_resolution_method'] for a in lines if a.get('candidate_resolution_method'))),
+                              invoice_context_withdrawals=sum(a.get('invoice_context_status') == 'WITHDRAWN_EVIDENCE_REUSE_CONFLICT' for a in lines),
                               fully_supported_parents=len(supported), supported_allocation_lines=sum(a['sun_support_status'] == SUPPORTED for a in lines),
                               supported_allocations_in_fully_supported_parents=sum(len(r['allocations']) for r in supported),
                               human_review_transactions=len(reviews),
@@ -332,10 +624,15 @@ def export_results(output_dir, results, sun_rows, input_paths):
                 row.update(ims_transaction_id=p['ims_transaction_id'], ims_allocation_id=a['allocation_id'],
                            ims_source_row=a['source_row'], matched_amount=a['allocation_amount_numeric'],
                            ims_account=a['account'], ims_cost_center=a['cost_center'], matching_method=r['matching_method'],
-                           matching_evidence=json.dumps(r['candidate_combinations'], sort_keys=True))
+                           matching_account=r.get('matching_account', a['account']),
+                           derived_account_from_parent=r.get('derived_account_from_parent'),
+                           matching_evidence=json.dumps(dict(original_candidates=r['candidate_combinations'],
+                               active_candidates=r.get('active_candidate_combinations', []),
+                               invoice_context=r.get('invoice_context_evidence'),
+                               account_derivation=r.get('account_derivation')), sort_keys=True))
                 backup.append(row)
     update_fields=['accounting_period','ims_transaction_id','ims_allocation_id','source_workbook','source_sheet','source_row','current_backup','proposed_backup','sun_support_status']
-    backup_fields=sorted({k for r in sun_rows for k in r})+['ims_transaction_id','ims_allocation_id','ims_source_row','matched_amount','ims_account','ims_cost_center','matching_method','matching_evidence']
+    backup_fields=sorted({k for r in sun_rows for k in r})+['ims_transaction_id','ims_allocation_id','ims_source_row','matched_amount','ims_account','ims_cost_center','matching_method','matching_account','derived_account_from_parent','matching_evidence']
     write_csv(output_dir/'aic_ims_backup_updates.csv', updates, update_fields)
     write_csv(output_dir/'matched_sun_je_backup.csv', backup, backup_fields)
     def fingerprint(p):
@@ -349,8 +646,13 @@ def export_results(output_dir, results, sun_rows, input_paths):
                   outputs=[fingerprint(output_dir/n) for n in names], precision_tolerance=str(PRECISION_TOLERANCE),
                   aic_entity_account=AIC_ACCOUNT, source_sheet='Page1_1',
                   sun_semantics='Concur-derived supporting evidence with known extraction errors; not absolute accounting truth',
-                  eligibility='Unchanged clearing_dates: actual cleared/multiple_cleared_dates only',
-                  matching='Allocation Amount + Account + Cost Center; exact normalized vendor triangulation; whole explicit invoice groups only; no subsets or ordering tie-breaks; two-pass reuse',
+                  eligibility='Actual valid cleared/multiple_cleared_dates OR canonical blank with truly empty raw/date fields, normal source transaction and usable linked allocations; explicit non-date statuses excluded',
+                  matching='Allocation accounting first; approved coherent Trans Ref + Total Amount invoice context and controlled derived parent Account; no payment-day batches, arbitrary subsets or ordering tie-breaks; contextual dependency rollback and two-pass reuse',
+                  invoice_context_rules=['SIBLING_CONCUR_INVOICE_CONTEXT', 'CONTROLLED_PARENT_ACCOUNT_INHERITANCE'],
+                  total_amount_schema='Existing canonical Decimal text and raw_values_json; no inferred total when absent',
+                  rule_approval_provenance=['Codex empirical inspection', 'July positive-label benchmark',
+                      'Manual human review of underlying Concur/SUN source', 'Explicit approval of native invoice context and controlled derived Account'],
+                  diagnostic_only=['Payment-day buckets across different invoice references'],
                   payment_type_policy='ENFORCED; DIAGNOSTIC / PENDING ASCOT CONFIRMATION',
                   final_control='Signed parent source amount + all linked allocation Amounts = 0 within precision tolerance',
                   workbook_updates='Proposals only; JE insertion manual/pending')
@@ -362,7 +664,7 @@ def main():
     parser.add_argument('--ims', type=Path, default=Path('data/processed/aic_ims_all_months_transactions.csv'))
     parser.add_argument('--allocations', type=Path, default=Path('data/processed/aic_ims_all_months_allocations.csv'))
     parser.add_argument('--sun-dir', type=Path, default=Path('data/processed/sun_jnl'))
-    parser.add_argument('--output-dir', type=Path, default=Path('data/processed/verification/ims_to_sun_v6'))
+    parser.add_argument('--output-dir', type=Path, default=Path('data/processed/verification/ims_to_sun_v6_2'))
     args = parser.parse_args()
     files = sorted(args.sun_dir.glob('sun_jnl_????-??.csv'))
     if not files: raise FileNotFoundError('No canonical SUN files found')

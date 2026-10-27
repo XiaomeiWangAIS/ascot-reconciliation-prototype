@@ -125,7 +125,31 @@ Do not substitute whole-month netting. No shared reference, exact date, adjacenc
 
 Evidence: [void structure inspection](same_month_void_structure_inspection.md), `src/ascot/verify_ims_sun.py::ims_preverification`, [current specification and preserved rules version 5](ims_sun_verification.md), and `tests/test_verify_ims_sun.py` tests for exact netting, internal-only pairs, repeated groups, and historical population separation. The inspection identified **38 flagged rows / 19 apparent pair slots**, including repeated amounts and alternative live-payment arithmetic; its exploratory pairing recommendations are not additional current requirements.
 
-### IMS → SUN — current allocation supporting-evidence rules version 6
+### IMS → SUN — approved explicit Concur invoice evidence, version 6.2
+
+**APPROVED / CURRENT PRODUCTION DESIGN:** the owner authorized two general structural rules after Codex empirical inspection, July positive-label benchmark evaluation, and manual human review of the underlying Concur/SUN source. The approval supersedes diagnostic-only status for these two narrowly defined rules; it does not approve broader payment-day batching or payment-method equivalence.
+
+**Explicit Concur invoice context:** same vendor + nonempty Trans Ref + same finite Total Amount + compatible paid date/raw payment context, with all invoice Amounts reconciling to Total Amount and each IMS allocation's accounting dimensions agreeing. Neither Trans Ref alone nor Total Amount alone is sufficient. A unique pre-inference sibling anchor can resolve another allocation only through one complete, unique, non-reused invoice structure. Label: `SIBLING_CONCUR_INVOICE_CONTEXT`.
+
+**Controlled parent-Account inheritance:** a genuinely blank linked supplemental child Account may use the populated parent Account as a derived matching attribute only with no contradictory populated sibling Accounts, unique Amount/Cost Center/vendor evidence, one coherent common invoice covering the entire balanced parent, common matching SUN Account, and no ambiguity/reuse. Preserve the original blank, derived matching Account, parent provenance, derivation method and all SUN proof. Never alter raw or canonical IMS values. Label: `CONTROLLED_PARENT_ACCOUNT_INHERITANCE`.
+
+The SUN schema already preserves Decimal `total_amount` and raw source JSON. Missing totals do not enable inference; no total is invented. Historical exact/legacy behavior remains available when totals are absent. Coherent grouping plus allocation/parent reconciliation is required; neither rule permits arbitrary subset sums. If invoice evidence is contested, withdraw dependent inference and restore rivals before completing the reuse audit. No greedy winner is chosen.
+
+Eligibility remains 6.1 below. Same Month Void remains internal-only. Final full-parent net-zero remains mandatory. **Direct Debit → ACH remains PENDING ASCOT CONFIRMATION; Category-2 batching across different invoice references remains DIAGNOSTIC ONLY.** Approval is not permission for aliases, fuzzy thresholds, accounting-dimension bypass or manual-label overfitting.
+
+Evidence and provenance: [current specification](ims_sun_verification.md), [July benchmark diagnosis](ims_sun_july_benchmark_evaluation.md), source inspection printed during manual review, and explicit owner production approval in this session. Current results use separately versioned `ims_to_sun_v6_2`, July `allocation_v6_2`, and `approved_invoice_rules_v6_2_final` artifacts. Historical diagnostic reports remain preserved and describe their earlier policy state.
+
+### IMS → SUN — current eligibility correction, rules version 6.1
+
+**Current instruction, 2026-10-27:** retain Date Cleared logic and admit genuine canonical `blank` status alongside valid `cleared` and `multiple_cleared_dates`. For blank dates, require an empty preserved raw field and no date tokens, a normal source transaction, and at least one linked usable allocation (finite Amount, populated Account and Cost Center). Evaluate all linked allocations for final support; do not skip unusable companions. Blank is distinct from missing/invalid status and all explicit business status text. `outstanding`, `returned`, `same_month_void`, `void_reference` and other explicit non-date text remain SUN-ineligible. Same Month Void stays IMS-internal.
+
+Record `sun_eligibility_basis` as actual dates or truly blank. Blank dates assert no actual clearing evidence; their date-evidence control is NOT_APPLICABLE, while SUN support can pass independently. Allocation accounting, vendor/payment checks, reuse conflicts and final parent net-zero remain unchanged. No sanitizer changes. This supersedes version-6 dated-only eligibility, not the allocation design.
+
+Evidence: [current specification and preserved history](ims_sun_verification.md), verifier/inspection eligibility helper, and **118 passing tests**. Versioned outputs preserve old results and manual review workbook: `ims_to_sun_v6_1`, `ims_sun_allocation_inspection_v6_1`, and July `allocation_v6_1_confirmed`. Historical inputs contain no blank statuses, so Jan–Jul and validation July outcomes remain identical to version 6; the newly eligible path is validated synthetically. Payment relaxation remains **DIAGNOSTIC / PENDING ASCOT CONFIRMATION**.
+
+### IMS → SUN — allocation supporting-evidence rules version 6 (historical eligibility)
+
+The allocation design below remains current; its dated-only eligibility statements are superseded by version 6.1 above.
 
 **LOCKED design revision, 2026-10-27:** SUN JNL is a Concur-derived supporting source with known extraction errors outside project scope. SUN is not absolute truth; absent support does not mean IMS is wrong. Preserve unchanged Date Cleared eligibility: only genuine `cleared` / `multiple_cleared_dates`; Same Month Void is IMS-internal only. Date equality is not required.
 
@@ -242,6 +266,10 @@ The component sections above identify code, tests, reports, and manifests togeth
 | 2026-10-26 — historical-principle migration | Project owner supplied earlier decisions from the outside-repository historical memo/development discussions. Carried forward **LOCKED** empirical inspection, episode/decision-level allocation, human ownership and material audit trail, general processing, WF structural boundaries, upstream-control-to-JE architecture, exception routing, and evidence/matching governance. Checked against sanitizer code, QA, synthetic workflow skeleton, rejection gate, and current verifier. No newly supplied principle required **SUPERSEDED** status; existing superseded component rules in section 7 remain unchanged. |
 
 | 2026-10-27 — allocation revision | Superseded parent-Credit SUN matching after Jan–Jul allocation inspection; implemented allocation accounting-first support, final parent net-zero, residual review, proposal and JE exports. Kept eligibility/sanitizer/payment enforcement unchanged. Historical v5 documentation/results retained; payment relaxation still pending. |
+
+| 2026-10-27 — blank eligibility correction | Version 6.1 admits normal IMS transactions with truly blank Date Cleared and usable linked allocations alongside actual-date records. Explicit statuses remain excluded; allocation matching, payment, reuse and net-zero rules stay unchanged. No blank statuses exist in historical inputs; reruns reproduce prior results. Synthetic blank-path coverage added; full suite 118 passed. |
+
+| 2026-10-27 — approved native invoice rules | Version 6.2 promotes explicit Trans Ref + Total Amount invoice context and strictly controlled parent-Account inheritance after empirical inspection, positive-label benchmark and human source review. Raw Accounts remain unchanged; reuse dependency rollback and final net-zero required. Payment-day batching and Direct Debit → ACH are not promoted. |
 
 Historical validation on 2026-10-26: `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider` — **77 passed**. This verifies the current suite, not unresolved business meanings or unimplemented orchestration. Reviewed `git diff` and the new-file diff; a before/after content-hash inventory confirmed that this memo is the only added file and no existing non-cache project file changed. The pre-existing deletion of `src/ascot/inspect_current_month_control_variances.py` and other pre-existing untracked work were left untouched.
 
