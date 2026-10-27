@@ -223,3 +223,8 @@ data/raw/
 data/processed/
 data/validation/**/*.xlsx
 data/validation/**/processed/
+
+# State Payments diagnostic/acceptance outputs; keep scripts and Markdown reports.
+/docs/state_payments_july/
+/docs/state_payments_payment_event_grain/
+/docs/state_payments_production_july*/
