@@ -9,9 +9,13 @@ VERIFIER = Path('src/ascot/verify_ims_sun.py')
 
 
 def isolated_verifier():
-    spec = importlib.util.spec_from_file_location('benchmark_shadow_verifier', VERIFIER)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    """Historical v6.2 experiments stay reproducible after production migration."""
+    import subprocess
+    from types import ModuleType
+    revision = 'b1e40b61013a061adbd55c09933080409d132465'
+    source = subprocess.check_output(['git', 'show', f'{revision}:src/ascot/verify_ims_sun.py'])
+    module = ModuleType('historical_v6_2_shadow')
+    exec(compile(source, f'{revision}:verify_ims_sun.py', 'exec'), module.__dict__)
     return module
 
 

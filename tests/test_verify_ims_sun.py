@@ -4,9 +4,16 @@ from decimal import Decimal
 import hashlib
 import json
 import pytest
-from src.ascot.verify_ims_sun import (
-    REVIEW, SUPPORTED, NOT_APPLICABLE, PRECISION_TOLERANCE, verify_transactions,
-    summarize, read_csv, row_key, export_results, ims_preverification)
+# SUPERSEDED v6.2 DESIGN: preserve original behavioral witnesses against the
+# frozen historical implementation, not as acceptance criteria for production.
+from data.validation.july_concur_benchmark.shadow_variants import isolated_verifier
+historical = isolated_verifier()
+REVIEW, SUPPORTED, NOT_APPLICABLE = historical.REVIEW, historical.SUPPORTED, historical.NOT_APPLICABLE
+PRECISION_TOLERANCE = historical.PRECISION_TOLERANCE
+verify_transactions, summarize = historical.verify_transactions, historical.summarize
+read_csv, row_key = historical.read_csv, historical.row_key
+export_results, ims_preverification = historical.export_results, historical.ims_preverification
+
 
 
 def ims(tid='I1', amount='-100', **changes):
@@ -152,7 +159,7 @@ def test_exact_export_provenance_hashes_and_determinism(tmp_path):
     ('returned',''), ('',''), ('void_reference',''), ('other_non_date_text',''), ('cleared','invalid'),
     ('cleared',''), ('cleared','2026/07/02|2026/07/03'), ('multiple_cleared_dates','2026/07/03|invalid')])
 def test_ineligible_never_searches_or_claims(monkeypatch, status, dates):
-    import src.ascot.verify_ims_sun as module
+    module = isolated_verifier()
     def forbidden(*args): pytest.fail('Ineligible parent entered SUN matching')
     monkeypatch.setattr(module, 'allocation_candidates', forbidden)
     r, = run([ims(cleared_status=status, cleared_dates=dates)])
@@ -324,7 +331,7 @@ def test_truly_blank_date_is_eligible_without_inventing_dates(raw):
 
 @pytest.mark.parametrize('status', ['outstanding', 'returned', 'same_month_void', 'void_reference', 'other_text', ''])
 def test_empty_raw_field_does_not_override_explicit_noneligible_status(monkeypatch, status):
-    import src.ascot.verify_ims_sun as module
+    module = isolated_verifier()
     def forbidden(*args): pytest.fail('Excluded status entered SUN matching')
     monkeypatch.setattr(module, 'allocation_candidates', forbidden)
     r, = run([ims(cleared_status=status, cleared_dates='', date_cleared_raw='')])

@@ -1,4 +1,159 @@
-# Approved explicit Concur invoice rules — version 6.2
+# Concur-supported IMS payment verification — CURRENT LOCKED DESIGN
+
+**Design decision recorded 27 October 2026, after the clean July payment benchmark and explicit owner instruction to lock this design.** This document is the current Concur feature specification. Earlier specifications below are historical implementation records, not competing current general matching designs.
+
+**CURRENT LOCKED DESIGN — IMPLEMENTED, rules 7.0.** `verify_ims_sun.verify_transactions` now runs production parent-payment reconstruction in `src/ascot/concur_payments.py`. The Concur facade projects one relationship per supported parent, without asserting allocation-level evidence. Production acceptance on the clean July pair is **74/76: 60 direct, 14 netted, 2 ambiguous, 0 other unresolved**, exactly agreeing with the independent diagnostic. The v6.2 allocation-first implementation is **SUPERSEDED v6.2 DESIGN**, reproducible at `b1e40b61013a061adbd55c09933080409d132465`; parity with it is not current acceptance. Existing lifecycle and internal controls remain separate and unchanged.
+
+## 1. Business objective and relationship grain — CURRENT LOCKED DESIGN
+
+> Concur-supported IMS verification is IMS-centered, vendor-first, payment-level reconstruction: determine whether an IMS parent payment can be reliably supported by a unique direct Concur Amount or a unique complete residual exact-vendor/Concur-Paid-Date group, without requiring common accounting dimensions or IMS/Concur date equality.
+
+The primary object is an **IMS transaction**, not a Concur row or an IMS allocation. This is not symmetric IMS ↔ Concur reconciliation: not every IMS transaction must appear in Concur, not every Concur row must be used, and absence of Concur support does not establish that IMS is wrong. Concur is one supporting-evidence source; future sources such as State Payments are outside this feature.
+
+IMS is approximately **payment / bank-flow grain**: one amount leaves the bank. Concur is often finer **accounting/payment-detail grain**. One IMS payment may legitimately be represented by one or many Concur rows, including rows with different Accounts, Cost Centers, Trans Refs, Total Amounts and accounting classifications. **Many Concur rows → one IMS payment is a normal relationship.**
+
+Use the canonical IMS **parent payment Amount**, not each linked allocation Amount, as the reconstruction target. In the July benchmark this is the magnitude of the canonical negative parent Credit. Preserve linked allocations and original signed amounts; they are not extra payment parents. `Total Amount` must never substitute for the Concur `Amount` being summed.
+
+## 2. The two locked production relationship methods
+
+### Stage 1 — exact normalized vendor boundary
+
+Normalize the IMS parent vendor and Concur vendor with the existing deterministic `identity()` normalization: case, punctuation and whitespace handling only. Require exact equality of the resulting identities. Preserve both raw and normalized vendor names. No fuzzy similarity, aliases, substring matching or manually chosen vendor exceptions.
+
+### Stage 2 — `DIRECT_VENDOR_AMOUNT`
+
+Within the exact-vendor population, find unused Concur rows whose **Amount equals the IMS parent payment Amount**, using the existing Decimal precision tolerance `0.00001` for Excel precision noise.
+
+Exactly one valid, uniquely owned evidence row establishes `DIRECT_VENDOR_AMOUNT`, subject to the common ambiguity/reuse audit. Do not require Account equality, Cost Center equality, IMS transaction-date equality or IMS Date Cleared equality with Concur Paid Date. Multiple equal-Amount rows remain competing interpretations; row order, first match and date proximity cannot choose a winner.
+
+### Stage 3 — `VENDOR_SAME_CONCUR_DATE_NETTED_PAYMENT`
+
+For transactions not uniquely resolved directly, take the remaining unused Concur rows for that exact normalized vendor and group them by **Concur Paid Date**. A netted group contains two or more component rows. Sum the `Amount` of **every row in the complete relevant residual vendor/date group**.
+
+Exactly one complete group whose sum equals the IMS payment Amount establishes `VENDOR_SAME_CONCUR_DATE_NETTED_PAYMENT`, subject to the same ownership and ambiguity audit. Do not subdivide the group by Account, Cost Center, Trans Ref or Total Amount. Those fields are not additional group keys or universal vetoes. Do not mix dates, infer missing Amounts or manufacture a total from another field.
+
+The sequence is direct relationships first, their evidence reserved, then whole residual date groups. It is **not** the older allocation-first matcher followed by an optional vendor/day repair pass. Still-plausible direct rivals are not erased merely because a date-group sum exists.
+
+## 3. Date semantics and accounting information — LOCKED
+
+The netted condition is **Concur component Paid Dates equal each other**. It is not Concur Paid Date equal to either IMS date. IMS transaction date and Date Cleared must both remain available for interpretation; neither is a nearest-date tie-breaker.
+
+```text
+IMS Vendor A, July 9:                         243,750
+Concur Vendor A, Paid Date July 10:           168,750
+Concur Vendor A, Paid Date July 10:            75,000
+                                             -------
+                                             243,750
+```
+
+That date difference does not invalidate the relationship. Every successful July relationship happened to have a Concur Paid Date 1–4 days after IMS Transaction Date; this observation is not a new date-distance rule.
+
+**Account, Cost Center, Trans Ref and Total Amount are not universal payment-identity requirements.** Preserve them as accounting/supporting information for diagnostics, workpapers, interpretation and accounting classification. Different values must not automatically reject a legitimate payment reconstruction. A shared `Total Amount` or reference is not required, and neither is a replacement for summing actual component Amounts.
+
+## 4. Complete groups, ambiguity and evidence consumption — LOCKED
+
+- No arbitrary subset-sum, convenient row removal, source-row adjacency or date-proximity selection. The whole relevant residual vendor/date group reconciles or it does not. Subset-sum may explain an unresolved case diagnostically, but cannot confer support.
+- Evaluate direct candidates and competing IMS claims across the supplied population before reserving uniquely owned direct evidence. Do not let processing order select a winner.
+- Evaluate residual groups and their competing claims together. Multiple matching date groups, multiple direct rows, a competing plausible direct/netted interpretation, or multiple IMS claims on the same evidence remain ambiguous.
+- A Concur row cannot independently support multiple IMS payments without a separately authorized future relationship. Preserve conflicted claims; do not release or reassign them greedily to improve recall.
+- A relationship is supported only after uniqueness and non-reuse are established. Benchmark parent/row IDs describe witnesses, not production matching exceptions. Gold membership is an evaluation boundary, not a future matching predicate.
+
+The July diagnostic makes simultaneous provisional direct reservations and audits all remaining whole-date-group rivals; it does not iteratively release disputed direct rows and rematch until a convenient answer appears. This describes the validated two-stage experiment, not an additional matching method.
+
+
+## 5. July clean benchmark — principal design validation
+
+The owner has explicitly clarified the roles of:
+
+- `AIC IMS Concur Payments July 2026.xlsx`: finalized **positive IMS parent payments** known by accountants to be supportable by Concur. All **76 represented parents** are positives, including parents whose filtered workpaper does not reproduce every original allocation row. The denominator is 76, not the earlier allocation-completeness subset of 73.
+- `ConcurSUNNewJuly.xlsx`: the Concur backup population used to reconstruct those relationships; **190 AIC detail rows** are used. Eight summary/annotation rows are excluded from 198 nonempty rows after the header. Scope is the inspected AIC company/disbursement-bank population, not unrelated entities.
+
+The IMS workbook has **87 physical data rows: 76 parents and 11 supplemental rows**. Absence from that workbook never labels another IMS parent negative. Unused Concur rows are not exceptions.
+
+| Metric | Current executable v6.2 on new Concur source | Current locked vendor-first design, diagnostic result |
+|---|---:|---:|
+| Gold IMS parents | 76 | 76 |
+| Uniquely supported | 56 | **74** |
+| Gold parent recall | 73.68% | **97.37%** |
+| Direct / one-row relationships | 51 | **60** |
+| Same-date netted / multi-row relationships | 5 | **14** |
+| Ambiguous | 2 | **2** |
+| Other unresolved | 18 | **0** |
+
+Both recover **56**; only v6.2 **0**; only vendor-first **18**; neither / ambiguous **2**. The production matcher and independent diagnostic accept **99 distinct Concur rows**, with **zero reuse among accepted relationships**; four $21 evidence rows remain contested by the two NAIC parents. Reversing both input populations produces identical results.
+
+Among the 14 successful netted payments, **4** span different Accounts, **5** different Cost Centers, **11** different Trans Refs and **10** different Total Amounts. Cross-Account witnesses are R17/R20/R29/R73; cross-Cost-Center witnesses are R5/R20/R73/R124/R126 (all use prefix `IMS-2026-07-`). These are empirical examples, not hard-coded rules.
+
+**Positive-only limitation:** this validates the intended relationship structure among finalized Concur-supported IMS payments. It does not establish precision over the full IMS population or label unlisted parents as false positives/negatives. The benchmark's claim competition is scoped to its gold parents; full-population validation remains a migration check, not a new matching heuristic.
+
+The 18 recovered cases had historical v6.2 primary reasons: nine no-support, eight payment-type conflicts and one missing-accounting-fields case. Production now targets parent payment Amounts and does not apply the superseded payment/check, accounting-dimension or full-allocation-support identity vetoes. This implements the locked payment relationship; it does not declare payment-method labels equivalent. Parent/allocation net-zero and lifecycle controls still determine overall IMS verification separately.
+
+Reproducer: [`benchmark_vendor_first_payments.py`](../data/validation/concur_new_july/benchmark_vendor_first_payments.py). Thirteen focused diagnostic tests passed during the evaluation. Run with a fresh output directory:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m data.validation.concur_new_july.benchmark_vendor_first_payments --output-dir data/validation/concur_new_july/processed/vendor_first_design_replay
+```
+
+Retained evidence: [76-parent CSV](../data/validation/concur_new_july/processed/vendor_first_payments_final/gold_payment_cases.csv), [complete evaluation](../data/validation/concur_new_july/processed/vendor_first_payments_final/evaluation_report.md), [metrics and exact transition IDs](../data/validation/concur_new_july/processed/vendor_first_payments_final/summary.json), and [hash manifest](../data/validation/concur_new_july/processed/vendor_first_payments_final/manifest.json). These are ignored local artifacts; the runner and specification preserve the method and expected diagnostic metrics without committing raw workbooks/generated outputs.
+
+## 6. Supersession, verified meaning and unchanged boundaries
+
+**SUPERSEDED FOR GENERAL PAYMENT MATCHING:** “Amount + Account + Cost Center defines the general Concur matching identity,” allocation-first candidate selection, and requiring every accounting component to share dimensions or an explicit invoice structure before any payment reconstruction can be supported. They are prior design/earlier implementation, potentially useful for narrow allocation-specific relationships and diagnostics, not the current general payment-verification model.
+
+Earlier native-invoice context and controlled Account derivation remain preserved below with their original evidence. This lock adds no third general relationship method and does not silently reinstate old invoice/derivation gates in the new two-method path.
+
+Concur support means **reliable supporting evidence for the IMS payment was found**. It does not independently prove accounting classification, correct Account/Cost Center, final JE readiness, completion of the monthly reconciliation or absence of a need for human judgment. IMS internal controls, including Same Month Void and parent/allocation net-zero checks, remain separate and unchanged. A payment relationship does not repair an internal failure or authorize an accounting/workbook update.
+
+No new source eligibility, entity/bank scope, period, sanitizer, sign, precision or internal-control policy is introduced here. The v6.1 narrow blank-parent eligibility remains the executable baseline; this is distinct from matching identity. Architecture expansion, evidence routing, State Payments, human-review infrastructure, audit-system development and workbook-output work remain paused/outside this feature pin-down.
+
+## 7. Locked feature flow
+
+```mermaid
+flowchart TD
+    IMS[IMS parent payment] --> V[Exact normalized vendor]
+    V --> D{Unique unused direct Amount match?}
+    D -->|Yes| DM[DIRECT_VENDOR_AMOUNT]
+    D -->|No unique direct| R[Remaining unused exact-vendor Concur rows]
+    R --> G[Group by Concur Paid Date]
+    G --> S[Sum every Amount in complete residual date group]
+    S --> U{Exactly one matching group?}
+    U -->|Yes| NM[VENDOR_SAME_CONCUR_DATE_NETTED_PAYMENT]
+    DM --> A{Unique ownership and no competing interpretation?}
+    NM --> A
+    A -->|Yes| SUP[Supported by Concur]
+    A -->|No| AMB[Ambiguous: human judgment]
+    U -->|None and no plausible rivals| NO[Not supported by Concur]
+    U -->|Multiple, direct rivals or competing claims| AMB
+```
+
+The final safeguard also preserves unresolved direct rivals: passing through Stage 3 cannot erase them. Neither date proximity nor convenient subsets resolve the ambiguity branch.
+
+## 8. Production implementation and acceptance
+
+`verify_ims_sun.verify_transactions` validates canonical parent/allocation linkage and runs vendor-first payment reconstruction over every supplied eligible parent, including non-gold competitors. Candidate claims are scoped to the existing accounting period and exact AIC bank population. The inspected native `ConcurSUNNewJuly.xlsx` / `Sheet1` layout is also accepted with exact Company and Bank Account Name and absent or exact Bank Account Code; the missing code is never synthesized. Other native files/layouts are not silently admitted. The existing source adapter independently validates its unlabeled date column against the canonical Paid Date before use.
+
+`concur_payments.reconstruct` performs simultaneous direct reservations and complete residual vendor/Paid-Date groups, retaining every direct/group rival. Unresolved direct claims also block netted consumption of the same evidence. No iterative release, subset selection or order-based reassignment is introduced. Source signs and existing Decimal tolerance are preserved. Positive parent inflows, invalid/nonfinite/zero parent targets remain unsupported; the inspected gold acceptance population consists of outflows.
+
+`concur_evidence` emits `IMS_PARENT_PAYMENT` relationships with parent amount, all evidence row references and original rows. It emits no derived Account or individual allocation coverage. Full payment support can coexist with a failed internal allocation net control; the existing IMS coordinator keeps such a parent overall unresolved. Allocations are retained for internal controls and explicitly marked not evaluated at allocation evidence grain. The source-attempt shape and existing coordinator architecture are retained; policy version changes to `IMS_CONCUR_ONLY_2.0` identify the changed source semantics.
+
+The source CLI exports payment-level JSONL, summary and provenance, using a fresh output directory. It no longer produces allocation-based backup/JE proposals from payment-only support. This migration adds no workbook automation. The `legacy_results` facade key remains a compatibility name for detailed **current** results, not a promise of v6.2 content.
+
+Run the current acceptance check:
+
+```bash
+.venv/bin/python -m data.validation.concur_new_july.accept_vendor_first_production --output-dir data/validation/concur_new_july/processed/production_acceptance_replay
+.venv/bin/python -m pytest -q
+```
+
+Use a fresh output directory. The acceptance runner reads the two clean workbooks through the inspected adapter/crosswalk, compares every selected relationship and reason against the independent diagnostic, checks input-order independence and 99 unique evidence rows, and asserts 76 / 74 / 60 / 14 / 2 / 0. Gold-only recall is not precision or a guarantee that a full-population run has no additional non-gold competitors. Current production tests cover those competitors explicitly.
+
+Historical tests in `tests/test_verify_ims_sun.py` deliberately execute the frozen v6.2 Git object. Historical shadow variants also load that object, keeping old experiments reproducible. Current acceptance/invariants live in `tests/test_concur_payments.py`, source projection contracts in `tests/test_concur_evidence.py`, and retained internal-control/coordinator checks in `tests/test_verify_ims_transactions.py`. Historical frozen counts are not current production requirements.
+
+---
+
+# Historical approved explicit Concur invoice rules — version 6.2
+
+**SUPERSEDED FOR GENERAL PAYMENT MATCHING.** The following text records the earlier approval and implemented behavior at that stage. Its references to “current” or “now” are historical. It remains the frozen executable baseline, not the current general feature design above; its original rules, results and chronology are preserved.
 
 Two rules are now **APPROVED / CURRENT PRODUCTION DESIGN**, based on (1) Codex empirical inspection, (2) the July positive-label benchmark, and (3) manual human review of the underlying Concur/SUN source followed by explicit production approval. No vendor, account, reference, source-row or July-specific exception is used.
 

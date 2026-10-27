@@ -2,13 +2,15 @@
 
 As of **2026-10-27**. This is the master working-memory and rule-governance document for the reconciliation prototype. It consolidates current decisions; it does not change executable rules or rewrite historical results. Relative paths below resolve from the repository root unless linked explicitly.
 
+**Current Concur feature decision:** **CURRENT LOCKED DESIGN** is IMS-centered, vendor-first, parent-payment reconstruction using `DIRECT_VENDOR_AMOUNT` and `VENDOR_SAME_CONCUR_DATE_NETTED_PAYMENT`. The authoritative feature specification is [Concur-supported IMS payment verification](ims_sun_verification.md). **IMPLEMENTED, rules 7.0:** production `verify_ims_sun.py` delegates to vendor-first parent matching; the SUPERSEDED v6.2 DESIGN remains reproducible at `b1e40b61013a061adbd55c09933080409d132465`. Earlier allocation-first general identity is **SUPERSEDED FOR GENERAL PAYMENT MATCHING**; historical rules/results remain below. Architecture expansion is paused; this decision adds no routing, State Payments, review infrastructure or workbook automation.
+
 ## 1. Purpose, authority, and status legend
 
 Use this document to distinguish accepted rules from unresolved business meanings and experiments. Component reports retain their original evidence and chronology. If code, a report, and this memo disagree, record and investigate the discrepancy rather than silently choosing the result with the highest automation rate.
 
 | Status | Meaning |
 |---|---|
-| **LOCKED** | Empirically inspected, implemented, QA/tested, and accepted as the current rule/design. Acceptance here records the current project position; it does not imply that Ascot has approved unresolved business meanings. |
+| **LOCKED** | Accepted project rule or design with stated empirical evidence. Implementation/QA status is recorded separately: a locked design may await production migration. Acceptance does not imply that unresolved business meanings or unimplemented behavior have been approved/deployed. |
 | **PENDING ASCOT CONFIRMATION** | Evidence suggests a change may be appropriate, but Ascot has not confirmed the business rule. No production change is authorized by the evidence alone. |
 | **DIAGNOSTIC / EXPERIMENTAL** | Sensitivity analysis, counterfactual, validation experiment, or proposed analysis. Must not silently become production logic. |
 | **SUPERSEDED** | An earlier interpretation, implementation, or report-stage conclusion replaced by later evidence/decisions. Retained for provenance, no longer current. |
@@ -45,7 +47,7 @@ Implementation boundary: `src/ascot/workflow.py` illustrates episode ownership, 
 2. Run Previous Day → WF deterministic completeness control, including duplicate groups.
 3. Independently run current-month IMS → WF aggregate control using explicit WF IMS categories and normalized IMS actual-cleared statuses. This does not establish individual IMS/WF identities.
 4. Evaluate IMS internal controls, including Same Month Void period/absolute-amount groups. Void rows stop here for SUN purposes.
-5. Send only eligible actual-cleared-date IMS transactions to conservative SUN evidence verification. Preserve unsupported, ambiguous, conflicting, and excluded outcomes distinctly.
+5. For applicable IMS parents, the current Concur feature design is the vendor-first payment reconstruction specified in section 4. Production rules 7.0 implement this design; retained v6.1 eligibility includes the narrow truly blank-parent path. Preserve unsupported, ambiguous, conflicting and excluded source outcomes distinctly. This updates the feature reference, not the surrounding workflow architecture.
 6. Account for every rejection; escalate unknowns. Review exceptions and material human decisions before accountable finalization. A finalization gate does not freeze unrelated processing.
 
 These are distinct controls and populations; passing one does not prove another or establish source completeness beyond the inspected exports.
@@ -125,9 +127,33 @@ Do not substitute whole-month netting. No shared reference, exact date, adjacenc
 
 Evidence: [void structure inspection](same_month_void_structure_inspection.md), `src/ascot/verify_ims_sun.py::ims_preverification`, [current specification and preserved rules version 5](ims_sun_verification.md), and `tests/test_verify_ims_sun.py` tests for exact netting, internal-only pairs, repeated groups, and historical population separation. The inspection identified **38 flagged rows / 19 apparent pair slots**, including repeated amounts and alternative live-payment arithmetic; its exploratory pairing recommendations are not additional current requirements.
 
-### IMS → SUN — approved explicit Concur invoice evidence, version 6.2
+### Concur-supported IMS payments — CURRENT LOCKED DESIGN
 
-**APPROVED / CURRENT PRODUCTION DESIGN:** the owner authorized two general structural rules after Codex empirical inspection, July positive-label benchmark evaluation, and manual human review of the underlying Concur/SUN source. The approval supersedes diagnostic-only status for these two narrowly defined rules; it does not approve broader payment-day batching or payment-method equivalence.
+**Owner design-lock instruction, 2026-10-27, after clean July validation.** The primary object is an IMS parent payment; Concur provides supporting evidence. This is not symmetric reconciliation: not every IMS payment needs a Concur counterpart, not every Concur row must be used, and absent support is not an accounting failure. State Payments and other future sources are outside this feature.
+
+> Concur-supported IMS verification is IMS-centered, vendor-first, payment-level reconstruction: determine whether an IMS parent payment can be reliably supported by a unique direct Concur Amount or a unique complete residual exact-vendor/Concur-Paid-Date group, without requiring common accounting dimensions or IMS/Concur date equality.
+
+The **two locked production relationship methods**, in order, are:
+
+1. **`DIRECT_VENDOR_AMOUNT`:** existing deterministic exact normalized parent-vendor boundary; a unique unused, uniquely owned Concur row whose Amount equals the parent payment Amount. No fuzzy names, nearest-date choice, first-match selection, Account equality or Cost Center equality.
+2. **`VENDOR_SAME_CONCUR_DATE_NETTED_PAYMENT`:** for payments not uniquely resolved directly, use the remaining unused exact-vendor rows; group by Concur Paid Date and sum **every Amount in the complete residual group**. A unique matching group with unique evidence ownership supports the payment. Do not split the group by Account, Cost Center, Trans Ref or Total Amount.
+
+IMS is payment/bank-flow grain; Concur can be accounting/payment-detail grain. **Many Concur rows → one IMS payment is normal**, including different accounting dimensions, references and totals. These are retained supporting/accounting information, not universal payment-identity requirements. The important group-date condition is **Concur dates equal each other**, not IMS Transaction Date or Date Cleared equal Concur Paid Date. Existing Decimal precision tolerance is unchanged.
+
+
+**Principal empirical design validation:** `AIC IMS Concur Payments July 2026.xlsx` is the finalized positive parent-payment population; all **76 parents** are gold positives, with **87 physical data rows / 11 supplementals**. `ConcurSUNNewJuly.xlsx` supplies **190 AIC detail rows**. The standalone two-stage rule recovers **74/76 = 97.37%**, comprising **60 direct + 14 same-date netted**, with **2 ambiguous and 0 other unresolved**. On the same new Concur source v6.2 recovers **56/76 = 73.68%**: both 56, only v6.2 0, only new design 18, neither 2. Accepted evidence is non-reused and full input reversal preserves results. Among successful netted groups, Accounts differ in 4, Cost Centers in 5, references in 11 and Total Amounts in 10.
+
+This positive-only benchmark directly validates the intended payment relationship structure, not precision over the full IMS population. Unlisted parents are not negatives. The earlier 73-complete-allocation denominator describes original workpaper allocation coverage, not the validity of the 76 finalized parent-payment positives. Historical allocation-focused diagnoses remain as dated evidence.
+
+**Meaning of support:** reliable evidence for the IMS payment, not proof of accounting classification, correct Account/Cost Center, final JE readiness or monthly reconciliation completion. IMS internal controls remain separate. No source eligibility, void, sanitizer, entity/bank scope or internal net-zero policy is changed by this documentation task.
+
+**Implementation status — CURRENT LOCKED DESIGN IMPLEMENTED, rules 7.0.** The production matcher and parent-level Concur facade now reproduce the clean July 74/76 diagnostic (60 direct, 14 netted, two NAIC ambiguities) with no evidence reuse. General matching no longer applies the old payment/check, accounting-dimension or allocation-completeness identity vetoes. Existing lifecycle and parent/allocation controls remain independent. See [production implementation and acceptance](ims_sun_verification.md#8-production-implementation-and-acceptance) and the committed acceptance report.
+
+Evidence: [standalone runner](../data/validation/concur_new_july/benchmark_vendor_first_payments.py), [focused tests](../data/validation/concur_new_july/test_vendor_first_payments.py), [complete 76-parent CSV](../data/validation/concur_new_july/processed/vendor_first_payments_final/gold_payment_cases.csv), [detailed evaluation](../data/validation/concur_new_july/processed/vendor_first_payments_final/evaluation_report.md), and explicit owner design-lock instruction. Existing reports and immutable behavioral baseline are preserved.
+
+### IMS → SUN — frozen v6.2 implementation; SUPERSEDED FOR GENERAL PAYMENT MATCHING
+
+**APPROVED AT THE v6.2 STAGE / FROZEN EXECUTABLE IMPLEMENTATION:** the owner authorized two general structural rules after Codex empirical inspection, July positive-label benchmark evaluation, and manual human review of the underlying Concur/SUN source. That approval superseded diagnostic-only status for those two narrowly defined rules at that stage; it did not then approve broader payment-day batching or payment-method equivalence. The current general payment design above subsequently supersedes the allocation-first framing; the old executable is preserved in Git history and is no longer production acceptance.
 
 **Explicit Concur invoice context:** same vendor + nonempty Trans Ref + same finite Total Amount + compatible paid date/raw payment context, with all invoice Amounts reconciling to Total Amount and each IMS allocation's accounting dimensions agreeing. Neither Trans Ref alone nor Total Amount alone is sufficient. A unique pre-inference sibling anchor can resolve another allocation only through one complete, unique, non-reused invoice structure. Label: `SIBLING_CONCUR_INVOICE_CONTEXT`.
 
@@ -139,7 +165,7 @@ Eligibility remains 6.1 below. Same Month Void remains internal-only. Final full
 
 Evidence and provenance: [current specification](ims_sun_verification.md), [July benchmark diagnosis](ims_sun_july_benchmark_evaluation.md), source inspection printed during manual review, and explicit owner production approval in this session. Current results use separately versioned `ims_to_sun_v6_2`, July `allocation_v6_2`, and `approved_invoice_rules_v6_2_final` artifacts. Historical diagnostic reports remain preserved and describe their earlier policy state.
 
-### IMS → SUN — current eligibility correction, rules version 6.1
+### IMS → SUN — retained executable eligibility correction, rules version 6.1
 
 **Current instruction, 2026-10-27:** retain Date Cleared logic and admit genuine canonical `blank` status alongside valid `cleared` and `multiple_cleared_dates`. For blank dates, require an empty preserved raw field and no date tokens, a normal source transaction, and at least one linked usable allocation (finite Amount, populated Account and Cost Center). Evaluate all linked allocations for final support; do not skip unusable companions. Blank is distinct from missing/invalid status and all explicit business status text. `outstanding`, `returned`, `same_month_void`, `void_reference` and other explicit non-date text remain SUN-ineligible. Same Month Void stays IMS-internal.
 
@@ -147,11 +173,11 @@ Record `sun_eligibility_basis` as actual dates or truly blank. Blank dates asser
 
 Evidence: [current specification and preserved history](ims_sun_verification.md), verifier/inspection eligibility helper, and **118 passing tests**. Versioned outputs preserve old results and manual review workbook: `ims_to_sun_v6_1`, `ims_sun_allocation_inspection_v6_1`, and July `allocation_v6_1_confirmed`. Historical inputs contain no blank statuses, so Jan–Jul and validation July outcomes remain identical to version 6; the newly eligible path is validated synthetically. Payment relaxation remains **DIAGNOSTIC / PENDING ASCOT CONFIRMATION**.
 
-### IMS → SUN — allocation supporting-evidence rules version 6 (historical eligibility)
+### IMS → SUN — historical allocation rules v6; SUPERSEDED FOR GENERAL PAYMENT MATCHING
 
-The allocation design below remains current; its dated-only eligibility statements are superseded by version 6.1 above.
+The allocation design below records the earlier model retained by the frozen v6.2 implementation, not the current general payment-reconstruction design. Its dated-only eligibility statements were already superseded by version 6.1. Narrow allocation relationships and historical diagnostics remain useful; their accounting-first gate is not the current universal payment identity.
 
-**LOCKED design revision, 2026-10-27:** SUN JNL is a Concur-derived supporting source with known extraction errors outside project scope. SUN is not absolute truth; absent support does not mean IMS is wrong. Preserve unchanged Date Cleared eligibility: only genuine `cleared` / `multiple_cleared_dates`; Same Month Void is IMS-internal only. Date equality is not required.
+**Historical LOCKED design revision at the v6 stage, 2026-10-27:** SUN JNL is a Concur-derived supporting source with known extraction errors outside project scope. SUN is not absolute truth; absent support does not mean IMS is wrong. The then-current Date Cleared eligibility was only genuine `cleared` / `multiple_cleared_dates`; Same Month Void was IMS-internal only. Date equality was not required.
 
 Reuse canonical linked allocations without changing the locked sanitizer. Match allocation **Amount + Account + Cost Center** first, then triangulate vendor/payee identity; populated allocation descriptions take precedence over parent payee. Exact normalization only; no fuzzy thresholds. Missing dimensions remain review. Supplemental rows with blank Credit still contribute their Amount. Enumerate exact SUN rows and complete explicit invoice-reference groups only, supported by observed April/June/July splits. No arbitrary subsets, parent-Credit target, first-match-wins, or ordering tie-breaks. Preserve exact AIC filter and two-pass reuse auditing, including unresolved plausible candidates. Do not enable many-to-one evidence reuse without business proof.
 
@@ -178,13 +204,15 @@ Evidence: `src/ascot/verify_ims_sun.py`, `tests/test_verify_ims_sun.py`, [verifi
 
 ## 5. PENDING ASCOT CONFIRMATION items
 
-**Payment-type meaning — PENDING ASCOT CONFIRMATION**, supported by **DIAGNOSTIC / EXPERIMENTAL** results below. IMS `Direct Debit` frequently corresponds to SUN `ACH` or `Wire`. This strongly suggests payment type may be supplementary rather than a hard identity criterion, but Ascot must confirm the business meaning, including check-reference semantics and exceptions. The current veto remains LOCKED until a documented replacement is approved and validated. The shadow bypass disables the entire payment/check identity test; it does not establish a narrowly approved Direct Debit equivalence.
+**Payment-type meaning — PENDING ASCOT CONFIRMATION**, supported by the earlier **DIAGNOSTIC / EXPERIMENTAL** results below. IMS `Direct Debit` frequently corresponds to SUN `ACH` or `Wire`; business meaning, check-reference semantics and exceptions remain distinct questions. The historical v6.2 veto remains reproducible in Git; rules 7.0 no longer apply it as a payment-identity condition. The newly locked vendor-first relationship design and its 74/76 benchmark must not be described as a payment-method equivalence: that diagnostic did not apply the old veto. The production migration explicitly replaces the old veto on the general payment path without asserting payment-method equivalence.
 
 **Source/business exceptions — PENDING ASCOT CONFIRMATION:** explain Jan +300 and Feb −2,220; confirm March and June SUN export completeness; establish authoritative treatment of edited working-sheet values and missing accounts; explain void accounting-dimension discrepancies and repeated cancellation structures where business interpretation matters. These questions do not alter the locked canonical-sheet or internal net-zero rules.
 
 ## 6. DIAGNOSTIC / EXPERIMENTAL findings
 
-### Payment/check sensitivity — DIAGNOSTIC / EXPERIMENTAL; policy change PENDING ASCOT CONFIRMATION
+### Historical payment/check sensitivity — DIAGNOSTIC / EXPERIMENTAL; not current feature metrics
+
+The counts below belong to the earlier implementation stage. They are preserved evidence, not the new 76-parent clean payment benchmark or current v6.2 rates. Current design and implementation status are stated in section 4.
 
 A separate in-memory verifier module disabled **only `payment_agrees`**, holding eligibility, exact names, period/entity scope, dates/order, amounts, candidate bounds, ambiguity handling, and non-reuse constant. No production rule was changed.
 
@@ -219,6 +247,9 @@ An LLM-assisted human-review mechanism for semantic name resolution may be evalu
 
 | SUPERSEDED position | Why replaced / current boundary | Provenance |
 |---|---|---|
+| Amount + Account + Cost Center as the universal Concur payment identity; allocation-first matching as the general model | **SUPERSEDED FOR GENERAL PAYMENT MATCHING** by IMS-centered exact-vendor parent-payment reconstruction. Narrow allocation-specific methods remain historical/diagnostic tools, not mandatory gates for the two locked payment methods. | Explicit owner design lock after the clean July benchmark; current `ims_sun_verification.md`. |
+| All cross-reference/date-group payment reconstruction is only an unconfirmed idea | The specific `VENDOR_SAME_CONCUR_DATE_NETTED_PAYMENT` design is now locked alongside `DIRECT_VENDOR_AMOUNT`. This does not promote arbitrary subsets or every earlier residual/aggregation experiment. Production rules 7.0 now implement the two methods; v6.2 is historical. | July clean pair, standalone 74/76 evaluation and owner instruction. |
+| Treating the finalized July workbook solely as selected allocation labels when defining gold parent support | Owner clarified that all 76 represented parent payments are finalized positives. The earlier 73-complete figure remains a historical original-allocation-coverage measure, not a reduced gold payment denominator. | Current task's gold-role clarification and vendor-first benchmark. |
 | Sending Same Month Void groups or positive/negative identity-context members to SUN, or allowing special void reuse | Version 5 limits voids to IMS-internal control; only actual-dated rows search/claim SUN. | `docs/ims_sun_verification.md`; verifier version 5 and internal-only void tests. |
 | Mandatory shared reference for void cancellation | Inspection found zero shared explicit identifiers across 19 apparent pair slots; current control uses period/absolute amount and exact net zero. | `docs/same_month_void_structure_inspection.md`; `ims_preverification`. |
 | Exploratory void graph/reciprocal-uniqueness recommendations as if they were implemented rules | Inspection proposals do not override the accepted pair/group net-zero control. Vendor/date/account similarity is not mandatory. | Same inspection vs version 5 implementation. |
@@ -231,7 +262,8 @@ Whole-month void netting, append-all-sheet SUN ingestion, arbitrary deduplicatio
 
 | Status | Question / next required evidence |
 |---|---|
-| **PENDING ASCOT CONFIRMATION** | Are IMS Direct Debit / SUN ACH or Wire labels different representations of the same business event? Is payment type supplementary? What must remain mandatory for checks and numeric SUN payment fields? Obtain an explicit business decision before changing `payment_agrees`. |
+| **PENDING ASCOT CONFIRMATION** | Are IMS Direct Debit / SUN ACH or Wire labels different representations of the same business event? Is payment type supplementary? What must remain mandatory for checks and numeric SUN payment fields? The legacy helper remains historical; current vendor-first matching does not call it or infer label equivalence. |
+| **CURRENT LOCKED DESIGN / IMPLEMENTED rules 7.0** | Production implements the two parent-payment methods and population-wide ambiguity/reuse safeguards. Payment/check and allocation-completeness identity vetoes have been replaced on the general path; independent internal controls remain. See current acceptance report. |
 | **PENDING ASCOT CONFIRMATION** | What causes Jan/Feb aggregate differences, and how should they be resolved/accounted for without hiding historical exceptions? |
 | **PENDING ASCOT CONFIRMATION** | Are March/June SUN populations complete? Which source corrections are authoritative, including missing accounts and edited extracts? Preserve original values and explicit approvals. |
 | **PENDING ASCOT CONFIRMATION** | What do repeated void structures, live/reissued payment alternatives, and the inspected June Lockton account discrepancy mean economically? Internal zero-net pass does not answer these accounting questions. |
@@ -252,6 +284,7 @@ The component sections above identify code, tests, reports, and manifests togeth
 | IMS → WF | `tests/test_reconcile_current_month_ims_to_wf.py`; inspection reconstruction and reconciliation report/populations |
 | Rejections / accountability | `src/ascot/review_rejections.py` evaluation/gate/demo; synthetic workflow/episode record; dedicated automated coverage not established |
 | SUN sanitizer | `tests/test_sanitize_sun_jnl.py`; structure/QA reports; SUN manifest |
+| Current Concur payment-verification design | `docs/ims_sun_verification.md`; clean July pair; `data/validation/concur_new_july/benchmark_vendor_first_payments.py`, focused tests and `processed/vendor_first_payments_final/` evidence. Design locked and implemented; production acceptance 74/76. |
 | Void and IMS → SUN | `tests/test_verify_ims_sun.py`, including historical witnesses and no-search/no-reuse exclusion tests; rules-v5 manifest/results |
 | Payment sensitivity / new July | Historical witness report; isolated adapter manifest; business-key crosswalk; A/B JSONL results and comparison summary |
 
@@ -270,6 +303,9 @@ The component sections above identify code, tests, reports, and manifests togeth
 | 2026-10-27 — blank eligibility correction | Version 6.1 admits normal IMS transactions with truly blank Date Cleared and usable linked allocations alongside actual-date records. Explicit statuses remain excluded; allocation matching, payment, reuse and net-zero rules stay unchanged. No blank statuses exist in historical inputs; reruns reproduce prior results. Synthetic blank-path coverage added; full suite 118 passed. |
 
 | 2026-10-27 — approved native invoice rules | Version 6.2 promotes explicit Trans Ref + Total Amount invoice context and strictly controlled parent-Account inheritance after empirical inspection, positive-label benchmark and human source review. Raw Accounts remain unchanged; reuse dependency rollback and final net-zero required. Payment-day batching and Direct Debit → ACH are not promoted. |
+
+| 2026-10-27 — Concur payment feature design pinned after clean July benchmark | Explicit owner instruction locks IMS-centered, vendor-first parent-payment reconstruction: `DIRECT_VENDOR_AMOUNT` then complete residual `VENDOR_SAME_CONCUR_DATE_NETTED_PAYMENT`. Account/Cost Center/Trans Ref/Total Amount and IMS date equality are not universal payment identity. General allocation-first framing is superseded; all historical evidence is preserved. Clean gold: 74/76 (60 direct, 14 netted, 2 ambiguous), versus v6.2 56/76 on the same source. **DESIGN PINNED; PRODUCTION MATCHER NOT YET MIGRATED.** Architecture work stays paused; this is documentation-only. |
+| 2026-10-27 — Concur production migration and feature acceptance | **CURRENT LOCKED DESIGN IMPLEMENTED, rules 7.0.** Production parent-payment matching and facade reproduce 74/76 (60 direct, 14 netted, two NAIC ambiguities) on the clean July pair. Lifecycle/internal allocation controls remain separate. Historical v6.2 tests execute the frozen Git object rather than imposing parity on current code. See [acceptance record](CONCUR_VENDOR_FIRST_ACCEPTANCE.md). No State Payments, merge or additional source. |
 
 Historical validation on 2026-10-26: `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider` — **77 passed**. This verifies the current suite, not unresolved business meanings or unimplemented orchestration. Reviewed `git diff` and the new-file diff; a before/after content-hash inventory confirmed that this memo is the only added file and no existing non-cache project file changed. The pre-existing deletion of `src/ascot/inspect_current_month_control_variances.py` and other pre-existing untracked work were left untouched.
 
