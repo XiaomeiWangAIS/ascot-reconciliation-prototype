@@ -1626,6 +1626,7 @@ def reconcile_period(
 def reconcile_current_month_ims_to_wf(
     accounting_period=None,
     tolerance=DEFAULT_TOLERANCE,
+    *, ims_canonical=None, wf_canonical=None, snapshot_manifest=None,
 ):
     """
     Run the current-month IMS -> WF aggregate control.
@@ -1662,14 +1663,19 @@ def reconcile_current_month_ims_to_wf(
     # LOAD EXPLICIT/NORMALIZED INPUTS ONLY
     # --------------------------------------------------------
 
-    raw_wf_rows = read_csv(
-        WF_CATEGORY_PATH
-    )
+    from .control_snapshot import validate_snapshot, validate_periods
+    snapshot = None
+    if ims_canonical is not None or wf_canonical is not None or snapshot_manifest:
+        if ims_canonical is None or wf_canonical is None:
+            raise ValueError('Both --ims-canonical and --wf-canonical are required')
+        snapshot = validate_snapshot({'ims': ims_canonical, 'wf': wf_canonical},
+                                     snapshot_manifest, accounting_period)
+    raw_wf_rows = read_csv(wf_canonical or WF_CATEGORY_PATH)
 
 
-    raw_ims_rows = read_csv(
-        IMS_TRANSACTION_PATH
-    )
+    raw_ims_rows = read_csv(ims_canonical or IMS_TRANSACTION_PATH)
+    if snapshot:
+        validate_periods({'ims': raw_ims_rows, 'wf': raw_wf_rows}, snapshot['accounting_period'])
 
 
     # --------------------------------------------------------
@@ -1821,6 +1827,7 @@ def reconcile_current_month_ims_to_wf(
 
     return {
 
+        "snapshot": snapshot,
         "control_name":
             "reconcile_current_month_ims_to_wf",
 
@@ -1902,6 +1909,7 @@ def write_outputs(
 
 
     report = {
+        "snapshot": result.get("snapshot"),
 
         "control_name":
             result[
@@ -2225,6 +2233,10 @@ def parse_arguments():
     )
 
 
+    parser.add_argument('--output-dir', type=Path)
+    parser.add_argument('--ims-canonical', type=Path)
+    parser.add_argument('--wf-canonical', type=Path)
+    parser.add_argument('--snapshot-manifest', type=Path)
     return parser.parse_args()
 
 
@@ -2257,9 +2269,20 @@ def main():
         accounting_period=args.period,
 
         tolerance=tolerance,
+        ims_canonical=args.ims_canonical, wf_canonical=args.wf_canonical,
+        snapshot_manifest=args.snapshot_manifest,
     )
 
 
+    if args.output_dir:
+        global OUTPUT_FOLDER, MONTHLY_OUTPUT_PATH, EXCEPTION_OUTPUT_PATH
+        global WF_POPULATION_OUTPUT_PATH, IMS_POPULATION_OUTPUT_PATH, REPORT_OUTPUT_PATH
+        OUTPUT_FOLDER = args.output_dir
+        MONTHLY_OUTPUT_PATH = OUTPUT_FOLDER / MONTHLY_OUTPUT_PATH.name
+        EXCEPTION_OUTPUT_PATH = OUTPUT_FOLDER / EXCEPTION_OUTPUT_PATH.name
+        WF_POPULATION_OUTPUT_PATH = OUTPUT_FOLDER / WF_POPULATION_OUTPUT_PATH.name
+        IMS_POPULATION_OUTPUT_PATH = OUTPUT_FOLDER / IMS_POPULATION_OUTPUT_PATH.name
+        REPORT_OUTPUT_PATH = OUTPUT_FOLDER / REPORT_OUTPUT_PATH.name
     write_outputs(
         result
     )

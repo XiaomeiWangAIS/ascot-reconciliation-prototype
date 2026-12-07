@@ -164,7 +164,7 @@ NOT_APPLICABLE = 'NOT_APPLICABLE'
 
 
 def aic_population(rows):
-    """Exact inspected AIC bank scope for canonical and native July layouts.
+    """Exact AIC bank scope for canonical and validated native layouts.
 
     Native Sheet1 lacks a bank code; preserve that absence, never synthesize it.
     Other layouts must continue to supply the exact canonical bank code.
@@ -175,7 +175,6 @@ def aic_population(rows):
         if r.get('source_sheet') == 'Page1_1':
             return r.get('bank_account_code') == AIC_ACCOUNT[2]
         return (r.get('source_sheet') == 'Sheet1'
-            and Path(r.get('source_file', '')).name == 'ConcurSUNNewJuly.xlsx'
             and r.get('bank_account_code') in (None, '', AIC_ACCOUNT[2]))
     return sorted((r for r in rows if included(r)), key=row_key)
 
@@ -525,7 +524,7 @@ def export_results(output_dir, results, sun_rows, input_paths):
         target_grain='IMS_PARENT_PAYMENT',
         internal_controls='Separate from payment support; preserved lifecycle and parent/allocation net controls',
         aic_entity_account=AIC_ACCOUNT,
-        source_scope='Page1_1 with exact bank code; inspected ConcurSUNNewJuly.xlsx Sheet1 with exact company/bank name and absent or exact code',
+        source_scope='Page1_1 with exact bank code; native Sheet1 with exact company/bank name and absent or exact code',
         accounting_proposals='Not generated from payment-only evidence')
     (output_dir/'verification_manifest.json').write_text(json.dumps(manifest,indent=2,sort_keys=True)+'\n')
 

@@ -1,3 +1,8 @@
+# LEGACY DEVELOPMENT SCRIPT — DEPRECATED. Do not use for production reconciliation.
+# Historical code is retained for reference only; its matching rules are obsolete.
+if __name__ == "__main__":
+    raise SystemExit("Legacy development script; production use is disabled. Use python -m ascot.reconcile_aic instead.")
+
 """
 IMS Verification Tool  (v2)
 ===========================

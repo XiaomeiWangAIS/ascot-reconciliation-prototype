@@ -4,7 +4,7 @@ As of **2026-10-28**. This is the master working-memory and rule-governance docu
 
 ## Current production AIC workflow — LOCKED and manually accepted
 
-The current production entrypoint is `src/ascot/run_aic_workpaper.py`; execution and workbook behavior are documented in [README](../README.md). Three real monthly workbooks are required: Resource Pro Cash, Concur, and State Payments. The manually separated Concur-supported and State-Payment-supported IMS workbooks are positive-label validation fixtures only, never required production inputs.
+The stable monthly command is `python -m ascot.reconcile_aic`, delegating to the accepted `src/ascot/run_aic_workpaper.py` runner. Usage is documented in [Run monthly AIC reconciliation](RUN_MONTHLY_AIC_RECONCILIATION.md) and [README](../README.md). Three real monthly workbooks are required: Resource Pro Cash, Concur, and State Payments. The manually separated Concur-supported and State-Payment-supported IMS workbooks are positive-label validation fixtures only, never required production inputs.
 
 The complete canonical IMS population goes through the unchanged Concur verifier first. Concur-supported parents are removed before the unchanged STATE_PAYMENTS_1.1 verifier runs. Ownership is exclusive; evidence reuse and duplicate backup evidence fail validation. Source matching rules remain those locked in their feature specifications.
 

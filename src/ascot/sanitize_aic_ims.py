@@ -1000,6 +1000,7 @@ def row_values(
 
 def excel_serial_to_iso(
     value,
+    epoch=datetime(1899, 12, 30),
 ):
     """
     Convert Excel numeric date/time serial into an ISO string.
@@ -1021,12 +1022,7 @@ def excel_serial_to_iso(
         return None
 
 
-    excel_origin = datetime(
-        1899,
-        12,
-        30,
-    )
-
+    excel_origin = epoch
 
     converted = (
 
@@ -1626,6 +1622,18 @@ def sanitize_one_workbook(
     # READ ACTUAL AIC IMS XML
     # ========================================================
 
+    # Workbook metadata is the sole authority for Excel serial dates.
+    with zipfile.ZipFile(workbook_path) as archive:
+        workbook_xml = ET.fromstring(archive.read("xl/workbook.xml"))
+    properties = workbook_xml.find(
+        "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}workbookPr"
+    )
+    date1904 = properties.get("date1904", "0") if properties is not None else "0"
+    if date1904 not in {"0", "1", "false", "true"}:
+        raise ValueError(f"Unsupported Excel date1904 value: {date1904!r}")
+    excel_epoch = (datetime(1904, 1, 1) if date1904 in {"1", "true"}
+                   else datetime(1899, 12, 30))
+
     raw_rows = read_aic_ims_rows(
         workbook_path
     )
@@ -2045,7 +2053,7 @@ def sanitize_one_workbook(
 
             transaction_datetime = (
                 excel_serial_to_iso(
-                    transaction_date
+                    transaction_date, epoch=excel_epoch
                 )
             )
 

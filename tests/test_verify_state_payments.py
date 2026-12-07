@@ -240,7 +240,14 @@ def test_concur_and_ims_sanitizer_sources_unchanged_from_finalized_feature():
     sha='911b67cc1efbd6b94f621565b79acf97dd3a2ca9'
     for name in ('concur_payments.py','concur_evidence.py','verify_ims_sun.py','verify_ims_transactions.py','sanitize_aic_ims.py'):
         path='src/ascot/'+name
-        assert Path(path).read_bytes()==subprocess.check_output(['git','show',sha+':'+path])
+        expected = subprocess.check_output(['git','show',sha+':'+path])
+        if name == 'sanitize_aic_ims.py':
+            from hardening_source_contract import expected_epoch_aware_sanitizer
+            expected = expected_epoch_aware_sanitizer(expected)
+        if name == 'verify_ims_sun.py':
+            from test_native_concur_input import expected_filename_independent_verifier
+            expected = expected_filename_independent_verifier(expected)
+        assert Path(path).read_bytes() == expected
 
 
 def test_no_filing_programme_or_accounting_metadata_is_required():

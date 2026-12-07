@@ -1918,7 +1918,25 @@ def reconcile_previous_day_to_wf(
 # MAIN PROGRAM
 # ============================================================
 
-def main():
+def main(argv=None):
+    import argparse
+    from .control_snapshot import validate_snapshot, validate_periods
+    parser = argparse.ArgumentParser(description='Previous-Day / WF control; defaults are historical convenience snapshots')
+    parser.add_argument('--previous-day-canonical', type=Path)
+    parser.add_argument('--wf-canonical', type=Path)
+    parser.add_argument('--snapshot-manifest', type=Path)
+    parser.add_argument('--output-dir', type=Path)
+    args = parser.parse_args(argv)
+    snapshot = None
+    if args.previous_day_canonical or args.wf_canonical or args.snapshot_manifest:
+        if not args.previous_day_canonical or not args.wf_canonical:
+            raise ValueError('Both --previous-day-canonical and --wf-canonical are required')
+        snapshot = validate_snapshot({'previous_day': args.previous_day_canonical, 'wf': args.wf_canonical}, args.snapshot_manifest)
+    global OUTPUT_ROOT
+    if args.output_dir:
+        OUTPUT_ROOT = args.output_dir
+        OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+
 
     print(
         "ASCOT CONTROL: "
@@ -1931,14 +1949,17 @@ def main():
     # ========================================================
 
     previous_day_rows = read_csv(
-        PREVIOUS_DAY_PATH
+        args.previous_day_canonical or PREVIOUS_DAY_PATH
     )
 
 
     wf_rows = read_csv(
-        AIC_WF_PATH
+        args.wf_canonical or AIC_WF_PATH
     )
 
+
+    if snapshot:
+        validate_periods({'previous_day': previous_day_rows, 'wf': wf_rows}, snapshot['accounting_period'])
 
     # ========================================================
     # DETERMINE ACCOUNTING PERIODS
@@ -2205,6 +2226,7 @@ def main():
 
 
     overall_summary = {
+        "snapshot": snapshot,
 
         "control_name":
             "reconcile_previous_day_to_wf",

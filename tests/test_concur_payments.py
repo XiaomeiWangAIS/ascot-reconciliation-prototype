@@ -152,7 +152,10 @@ def test_source_period_entity_scope_and_parent_vendor_only():
         assert r['sun_support_status']!='SUPPORTED'
     native=dict(good,source_file='data/raw/ConcurSUNNewJuly.xlsx',source_sheet='Sheet1',bank_account_code=None)
     assert v.verify_transactions([source],[native],[line])[0]['sun_support_status']=='SUPPORTED'
-    assert v.verify_transactions([source],[dict(native,source_file='unapproved.xlsx')],[line])[0]['sun_support_status']!='SUPPORTED'
+    for filename in ('unapproved.xlsx', 'August Concur.xlsx'):
+        assert v.verify_transactions([source],[dict(native,source_file=filename)],[line])[0]['sun_support_status']=='SUPPORTED'
+    for change in ({'company':'OTHER'}, {'bank_account_name':'wrong'}, {'bank_account_code':'wrong'}, {'source_sheet':'Unknown'}):
+        assert v.verify_transactions([source],[dict(native,**change)],[line])[0]['sun_support_status']!='SUPPORTED'
 
 
 def test_population_claims_include_non_gold_competitors_and_preserve_lifecycle_exclusion():

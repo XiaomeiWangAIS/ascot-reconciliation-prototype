@@ -970,6 +970,14 @@ def sanitize_workbook(
                     )
 
 
+                    required = {"as-of date", "acct no", "acct name", "tran desc",
+                                "debit amt", "credit amt"}
+                    missing = required - set(normalized_values)
+                    duplicates = {name for name in HEADER_MAP
+                                  if normalized_values.count(name) > 1}
+                    if missing or duplicates:
+                        raise ValueError(f"Invalid WF mandatory headers: missing={sorted(missing)}, duplicate={sorted(duplicates)}")
+
                     # Map Excel positions to canonical fields.
                     for column_number, cell in enumerate(
 

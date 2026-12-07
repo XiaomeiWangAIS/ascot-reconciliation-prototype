@@ -55,13 +55,18 @@ def read_ims_workbook(path,canonical_dir):
     return csv_rows('aic_ims_rows.csv'),csv_rows('aic_ims_transactions.csv'),csv_rows('aic_ims_allocations.csv'),qa
 
 
-def read_concur_workbook(path,accounting_period):
+def read_concur_workbook(path,accounting_period, *, source_snapshot_period=None):
     """Read existing canonical Page1_1 or the inspected native Sheet1 layout.
 
+    Native inputs require a separate source_snapshot_period assertion.
     Native G is the Paid Date column established by the prior source inspection;
     the production run needs no old export or gold workbook to re-prove it.
     Source provenance and the absent native bank code remain truthful.
     """
+    if source_snapshot_period is not None and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", source_snapshot_period):
+        raise ValueError('Invalid Concur source snapshot period; expected YYYY-MM')
+    if source_snapshot_period is not None and source_snapshot_period != accounting_period:
+        raise ValueError('Concur source snapshot period disagrees with target accounting period')
     path=Path(path)
     source_sha=hashlib.sha256(path.read_bytes()).hexdigest()
     cached=openpyxl.load_workbook(path,read_only=True,data_only=True)
@@ -76,12 +81,30 @@ def read_concur_workbook(path,accounting_period):
                 row['source_sha256']=source_sha
             return rows,dict(qa,header_row=qa['header_row'])
         if names!=['Sheet1']:raise ValueError('Unsupported Concur workbook layout')
+        if source_snapshot_period is None:
+            raise ValueError('Native Concur requires an explicit source snapshot period assertion; supply --period YYYY-MM')
         sheet=cached['Sheet1']
         if tuple(next(sheet.iter_rows(max_row=1,values_only=True)))!=NATIVE_HEADERS:
             raise ValueError('Native Concur headers differ from inspected layout')
         rows=[];excluded=[]
         for number,values in enumerate(sheet.iter_rows(min_row=2,values_only=True),2):
             if not any(v is not None and str(v).strip() for v in values):continue
+            # Full calendar Period metadata is authoritative; unsupported nonblank
+            # representations fail closed rather than being silently ignored.
+            native_period = values[8]
+            if native_period is not None and str(native_period).strip():
+                if isinstance(native_period, datetime):
+                    metadata_period = native_period.strftime('%Y-%m')
+                else:
+                    text = str(native_period).strip()
+                    if re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", text):
+                        metadata_period = text
+                    elif re.fullmatch(r"\d{4}(0[1-9]|1[0-2])", text):
+                        metadata_period = text[:4] + '-' + text[4:]
+                    else:
+                        raise ValueError(f'Concur row {number}: unsupported authoritative Period metadata; expected YYYY-MM or YYYYMM')
+                if metadata_period != source_snapshot_period:
+                    raise ValueError(f'Concur row {number}: authoritative Period conflicts with source snapshot period')
             if values[13]!='AIC' or values[14]!='AIC Disbursements (2693)':
                 excluded.append(number);continue
             row=dict(source_file=str(path),source_sheet='Sheet1',source_row=str(number),
@@ -95,12 +118,13 @@ def read_concur_workbook(path,accounting_period):
             if sanitize_sun_jnl.normalize(values[3],'amount') is None:
                 raise ValueError(f'Concur row {number}: missing cached Amount')
             rows.append(row)
-        # Retain the locked matcher's exact source/entity acceptance gate.
-        # Unsupported new layouts/filenames fail here instead of fabricating
-        # a bank code, sheet name, or silently treating evidence as unavailable.
+        if not rows:
+            raise ValueError('Native Concur workbook contains no rows in the AIC company/bank scope')
+        # Retain the exact entity/bank acceptance gate without a filename allowlist.
         if len(verify_ims_sun.aic_population(rows))!=len(rows):
             raise ValueError('Native Concur workbook is outside the locked verifier source scope')
         return rows,dict(source_file=str(path),source_sha256=source_sha,source_sheet='Sheet1',header_row=1,
+            accounting_period=accounting_period,source_snapshot_period=source_snapshot_period,
             column_count=sheet.max_column,detail_rows=len(rows),excluded_source_rows=excluded,
             adapter='Inspected native layout; G=Paid Date; source bank code remains absent')
     finally:cached.close()

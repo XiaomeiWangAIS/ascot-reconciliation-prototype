@@ -228,3 +228,6 @@ data/validation/**/processed/
 /docs/state_payments_july/
 /docs/state_payments_payment_event_grain/
 /docs/state_payments_production_july*/
+
+# Local input workbooks and reconciliation outputs
+/temp_test/

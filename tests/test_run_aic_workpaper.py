@@ -47,4 +47,11 @@ def test_frozen_matchers_and_ims_sanitizer_unchanged():
     for name in ('verify_ims_sun.py','concur_payments.py','concur_evidence.py','verify_ims_transactions.py',
                  'verify_state_payments.py','state_payments_state.py','sanitize_state_payments.py','sanitize_aic_ims.py'):
         path=Path('src/ascot')/name
-        assert path.read_bytes()==subprocess.check_output(['git','show',base+':'+str(path)])
+        expected = subprocess.check_output(['git','show',base+':'+str(path)])
+        if name == 'sanitize_aic_ims.py':
+            from hardening_source_contract import expected_epoch_aware_sanitizer
+            expected = expected_epoch_aware_sanitizer(expected)
+        if name == 'verify_ims_sun.py':
+            from test_native_concur_input import expected_filename_independent_verifier
+            expected = expected_filename_independent_verifier(expected)
+        assert path.read_bytes() == expected

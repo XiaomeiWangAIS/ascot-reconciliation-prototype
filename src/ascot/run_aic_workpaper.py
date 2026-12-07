@@ -14,7 +14,7 @@ def _sha(path):
     with Path(path).open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
 
 
-def run_month(resource_pro,concur_source,state_source,output_dir,*,outstanding_review=None,overwrite_output=False):
+def run_month(resource_pro,concur_source,state_source,output_dir,*,outstanding_review=None,overwrite_output=False,source_snapshot_period=None):
     sources={name:Path(path).resolve() for name,path in (
         ('resource_pro',resource_pro),('concur',concur_source),('state',state_source))}
     if len(set(sources.values()))!=3:raise ValueError('Three distinct production source workbooks are required')
@@ -26,7 +26,7 @@ def run_month(resource_pro,concur_source,state_source,output_dir,*,outstanding_r
     _,parents,allocations,ims_qa=read_ims_workbook(sources['resource_pro'],internal/'canonical')
     if ims_qa.get('ambiguous_supplemental_block_count') or ims_qa.get('source_continuation_inheritance_ambiguity_count'):
         raise ValueError('Canonical IMS linkage remains ambiguous; no workbook published')
-    concur,concur_qa=read_concur_workbook(sources['concur'],period)
+    concur,concur_qa=read_concur_workbook(sources['concur'],period,source_snapshot_period=source_snapshot_period)
     state,state_qa=read_state(sources['state'],accounting_period=period)
     result=route_ims_evidence(parents,allocations,concur,state,outstanding_review=outstanding_review)
     result['input_sha256']=hashes
@@ -41,7 +41,7 @@ def run_month(resource_pro,concur_source,state_source,output_dir,*,outstanding_r
         concur_header_row=concur_qa['header_row'],concur_source_sheet=concur_qa['source_sheet'],
         overwrite_output=overwrite_output)
     if any(_sha(path)!=hashes[name] for name,path in sources.items()):raise ValueError('Production source changed during run')
-    receipt=dict(inputs={name:str(path) for name,path in sources.items()},input_sha256=hashes,
+    receipt=dict(accounting_period=period,concur_source_snapshot_period=source_snapshot_period or period,inputs={name:str(path) for name,path in sources.items()},input_sha256=hashes,
         month=identity['month'],year=identity['year'],ims_parents=len(parents),
         ownership=result['source_ownership_counts'],internal_only_verified=result['internal_only_verified'],
         review=result['review_counts'],workbook=workbook)
@@ -55,13 +55,14 @@ def main():
     parser.add_argument('--concur',type=Path,required=True)
     parser.add_argument('--state-payments',type=Path,required=True)
     parser.add_argument('--output-dir',type=Path,required=True)
+    parser.add_argument('--period', help='Explicit Concur source snapshot period assertion (YYYY-MM); required for native Concur')
     parser.add_argument('--outstanding-review',choices=('flag','defer'))
     parser.add_argument('--overwrite-output',action='store_true')
     args=parser.parse_args()
     review=None if args.outstanding_review is None else args.outstanding_review=='flag'
     try:
         result=run_month(args.resource_pro,args.concur,args.state_payments,args.output_dir,
-            outstanding_review=review,overwrite_output=args.overwrite_output)
+            outstanding_review=review,overwrite_output=args.overwrite_output,source_snapshot_period=args.period)
     except ReviewPolicyRequired as exc:parser.error(str(exc))
     print(json.dumps(result,indent=2))
 
